@@ -85,7 +85,7 @@ class Posture:
         if pose != self.prev:
             self.prev, self.stable = pose, now
         if not self.idx or self.c.exit.is_set() or not 0 <= now-self.route_at < 15:
-            return pose, "等待 机器人网卡 直连"
+            return pose, "等待机器人网卡直连"
         state = self._nav("state", .8, now)
         if not state:
             return pose, "等待导航主机实时状态"
@@ -128,7 +128,7 @@ class Posture:
         except OSError:
             self.last += " · 本地记录写入失败"
 
-    def _finish(self, result, message):
+    def _finish(self, result, message, *, log=True):
         self.last = message
         self.pending = ""
         self.serial += 1
@@ -136,12 +136,24 @@ class Posture:
             if self.trace["ack"]=="waiting":
                 self.trace.update(ack="unknown",reply="未取得独立回执")
             self.trace.update(result=result,elapsed_ms=round((time.monotonic()-self.start)*1000))
-            self._log()
+            if log:
+                self._log()
 
-    def command(self, obj):
+    def interrupt(self):
+        # Invalidate an in-flight connect immediately. A sent command cannot
+        # be recalled. Do not wait for its response before an emergency stop.
+        with self.c.lock:
+            if self.pending:
+                record = self.trace is not None and self.trace["result"] == "waiting"
+                self._finish("interrupted", "已中断起卧跟踪，请核实机身状态", log=False)
+                return self._log if record else None
+
+    def command(self, obj, gate=None):
         # Reserve a single intent, then do the TCP connect outside the console lock.
         action = obj.get("action")
         with self.c.lock:
+            if gate is not None and not gate(obj):
+                return dict(ok=False,message="控制状态已变化，请重新核对机身")
             status = self.snapshot()
             if obj.get("confirmed") is not True or action not in status["allowed"]:
                 return dict(ok=False,message=status["reason"] or "动作与实机姿态不符")
@@ -178,6 +190,7 @@ class Posture:
                 self.start = now
                 self.count += 1
                 self.trace = dict(number=self.count, action=action, code=CODES[action], frame=seq,
+                    epoch=obj.get("epoch") if gate is not None else None,
                     source=s.getsockname(), destination="192.168.1.106:30000",
                     pc_ms=round(time.time()*1000), result="waiting", warning="",
                     ack="waiting", reply="等待主机回复", sent=False, states=[dict(value=before,ms=0)])

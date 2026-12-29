@@ -45,7 +45,10 @@ py -3 -m pip download --only-binary=:all: --no-deps --require-hashes --no-cache-
 | ROS 1、相机、选装负载识别 | `ros_read.py`、`sensor_hub.py`、`camera_hub.py`、`payloads.py` |
 | 测试机六气体 | `ms600_udp.py`。使用机载服务，普通同学无需打开串口 |
 | 替代串口方案，仅供维护人员评估 | `ms600_rtu.py`、`ms600_reader.py`、`ms600_relay.py`、`ms600_link.py`、`build_ms600.py` |
-| 实验性运动接口 | `motion.py`、`manual.py`。不要把这些路径的单元测试当成实机验证 |
+| TCP 电脑手柄 | `motion.py` 处理开始运动、方向输入、清零和停步，`sensor_hub.py` 估计踏步时的净速度。相关测试见 `test_motion.py`、`test_sensor_hub.py`、`test_control_ui.cjs` |
+| 独立 UDP 实验接口 | `manual.py`。单元测试与实机验证请分开记录 |
+
+改动启动方式或运动逻辑时，请检查三个模式。直接运行 `dashboard.py` 默认为只读，`--tcp-posture` 仅开放单次起卧和软急停，`--dashboard` 启动统一看板。保留 `X30-Posture-Only.cmd` 作为仅起卧入口。测试持续踏步时应覆盖无方向输入、松键清零后恢复踏步、主动停止、页面失焦和通信异常。请勿在自动化测试中连接实机。
 
 浏览器和后端在同一台电脑。用 `Invoke-RestMethod http://127.0.0.1:8765/api/status` 可在本机查看状态结构，其中可能含本地网卡、热点和实时数据，切勿整段贴到公开 Issue。`/api/health` 返回服务标识，响应头 `X-X30-Mode` 表示运行模式。不要将网页会话令牌写入日志。
 

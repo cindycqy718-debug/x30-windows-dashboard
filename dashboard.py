@@ -20,8 +20,8 @@ from x30_settings import ADAPTER, SSID, PC_IP
 from motion import MotionHub
 from manual import ManualHub
 from posture import Posture
-from telemetry import overview, nav_errors, event_warning
-from sensor_hub import SensorHub
+from telemetry import overview, nav_errors
+from sensor_hub import SensorHub, StepVelocity
 import x30
 import payloads
 import ms600_udp
@@ -35,6 +35,7 @@ MAX_AGE = {"state": .8, "task": 2.2, "obstacle": 2.2, "battery": 5, "motors": 5}
 FILES = {"index.html": "text/html; charset=utf-8", "style.css": "text/css",
          "app.js": "text/javascript", "cloud.js": "text/javascript", "icons.svg": "image/svg+xml"}
 ORIGIN = f"http://{HOST}:{PORT}"
+KEYBOARD_PROFILE = "unified-keys-v3"
 
 
 def controller_history(root):
@@ -55,6 +56,7 @@ def controller_history(root):
             return datetime.strptime(line[1:20],"%Y-%m-%d %H:%M:%S")
         when = stamp(hit)
         nearby = any(abs((stamp(l)-when).total_seconds()) <= 3 for l in errors)
+        client = int.from_bytes(socket.inet_aton(PC_IP), "little")
         cleaned = next((l[1:20] for l in reversed(data.get("link_events",[]))
                         if f"clean unactivated ip 0x{client:08x}" in l.lower()),None)
         return dict(checked=str(data["time"])[:19],received=str(when),
@@ -76,16 +78,22 @@ def direct():
 
 
 class Console:
-    def __init__(self, read_only=False, posture_only=False, client_profile=False, tcp_posture=False):
+    def __init__(self, read_only=False, posture_only=False, client_profile=False, tcp_posture=False,
+                 gamepad=False):
         self.read_only = read_only
         self.posture_only = posture_only and not read_only
         self.camera = CameraHub()
         self.sensors = SensorHub()
-        self.motion = MotionHub(lambda: event_warning(self.sensors.snapshot()))
+        self.gamepad = gamepad and not (read_only or posture_only)
+        self.motion = MotionHub(feedback=lambda: self.sensors.snapshot())
         self.manual = ManualHub(lambda: self.sensors.snapshot(), posture_only=self.posture_only,
                                 client_profile=client_profile and self.posture_only)
         self.tcp_pose = Posture(self) if tcp_posture and self.posture_only else None
-        self.channel = "tcp" if self.tcp_pose else "udp"
+        # The existing confirmed, single-shot posture path remains available
+        # before the operator enables the directional controls.
+        self.quick_pose = Posture(self) if self.gamepad else None
+        self.control_epoch = 0
+        self.channel = "tcp" if self.tcp_pose or self.gamepad else "udp"
         self.lock = threading.RLock()
         self.exit = threading.Event()
         self.token = secrets.token_urlsafe(32)
@@ -118,8 +126,8 @@ class Console:
 
     def stop(self):
         self.exit.set()
-        self.manual.stop()
         self.motion.stop()
+        self.manual.stop()
         for worker in self.workers:
             worker.join(1)
         self.sensors.stop()
@@ -153,6 +161,8 @@ class Console:
                 self.manual.route(bool(r), idx)
                 if self.tcp_pose:
                     self.tcp_pose.route(idx)
+                if self.quick_pose:
+                    self.quick_pose.route(idx)
                 if previous != idx:
                     # Retain the operator's selected channel, never its lease.
                     self.generation += 1
@@ -340,7 +350,32 @@ class Console:
             if self.tcp_pose:
                 return self.tcp_pose.snapshot()
             control = self.manual if self.channel=="udp" else self.motion
-            return {**control.snapshot(), "channel":self.channel}
+            status = {**control.snapshot(), "channel":self.channel}
+            if self.quick_pose and self.channel=="tcp":
+                quick = self.quick_pose.snapshot()
+                status["tx_count"] += quick["tx_count"]
+                status["quick"] = quick
+                quick["epoch"] = self.control_epoch
+                status["keyboard"] = True
+                status["step_window_ms"] = round(StepVelocity.WINDOW * 1000)
+                if "lie" not in quick["allowed"] or quick["pose"] != 3 or status["pose"] != 3:
+                    status["allowed"] = [a for a in status["allowed"] if a != "begin"]
+                if status["armed"] or status["pending"]:
+                    quick["allowed"] = []
+                if quick["pending"]:
+                    status.update(ready=False, pending=quick["pending"], reason=quick["reason"],
+                                  allowed=[a for a in status["allowed"] if a in ("stop","estop")])
+                if quick["pending"] or (quick["transition"] and not status["armed"]
+                                        and not status["pending"] and self.control_epoch == quick["transition"].get("epoch")):
+                    status["last"] = quick["last"]
+            return status
+
+    def _reserve_quick_pose(self, obj):
+        # Called under the same lock as arm, channel selection and stop.
+        current = self.motion.snapshot()
+        return (self.channel == obj.get("channel") == "tcp" and not current["armed"]
+                and not current["pending"] and not self.quick_pose.pending
+                and type(obj.get("epoch")) is int and obj["epoch"] == self.control_epoch)
 
     def inspect_payloads(self, host=None, topic=None):
         with self.lock:
@@ -404,15 +439,23 @@ class Console:
             if action not in ("stand","lie","estop") or obj.get("channel")!="tcp":
                 return dict(ok=False,message="仅支持本机 TCP 单次起卧和软急停")
             return self.tcp_pose.command(obj)
+        if self.quick_pose and action in ("stand","lie") and obj.get("quick") is True:
+            return self.quick_pose.command(obj, gate=self._reserve_quick_pose)
         with self.lock:
             if obj.get("channel") != self.channel:
                 return dict(ok=False,message="通道已变更，请核对后重试")
+            record_interrupt = None
+            if self.quick_pose and self.quick_pose.pending:
+                if action not in ("stop","estop"):
+                    return dict(ok=False,message="正在等待起卧反馈，不能同时操控")
+                record_interrupt = self.quick_pose.interrupt()
             if action=="channel":
                 choice = obj.get("choice")
                 current = self.control_status()
                 if not self.usb or choice not in ("tcp","udp") or current["armed"] or current["pending"]:
                     return dict(ok=False,message="无法切换，请确认链路且先安全停止并解除使能")
                 self.channel = choice
+                self.control_epoch += 1
                 return dict(ok=True,message="已选择电脑控制通道，未向机器狗发送动作")
             if self.channel=="udp":
                 if action in ("stand","lie","client_open"):
@@ -422,7 +465,18 @@ class Console:
                         if state.get("ChargeState")=="1" or state.get("OnDockState")=="1":
                             return dict(ok=False,message="机身正在充电或在桩，不能起卧")
                 return self.manual.command(obj)
-            return self.motion.command(obj)
+            if action == "begin":
+                if (not self.quick_pose or obj.get("confirmed") is not True or
+                        type(obj.get("epoch")) is not int or obj["epoch"] != self.control_epoch or
+                        type(obj.get("session")) is not int or obj["session"] != self.generation or
+                        "begin" not in self.control_status()["allowed"]):
+                    return dict(ok=False, message="未开始运动，请确认力控已站稳并重新核对页面")
+            result = self.motion.command(obj)
+            if result.get("ok") and action in ("arm","begin","stop","estop"):
+                self.control_epoch += 1
+            if record_interrupt:
+                record_interrupt()
+            return result
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -488,7 +542,7 @@ class Handler(BaseHTTPRequestHandler):
         if name == "api/health":
             mode = "monitor" if self.hub.read_only else "posture" if self.hub.posture_only else "full"
             return self.send(b"x30-console-v1", "text/plain", headers={"X-X30-Mode":mode,
-                "X-X30-Client":"tcp-posture" if self.hub.tcp_pose else "terminal" if self.hub.manual.client_profile else "standard"})
+                "X-X30-Client":KEYBOARD_PROFILE if self.hub.gamepad else "tcp-posture" if self.hub.tcp_pose else "terminal" if self.hub.manual.client_profile else "standard"})
         if name == "api/cloud":
             points = self.hub.sensors.cloud()
             return self.send(points, status=200 if points else 204)
@@ -559,12 +613,14 @@ def main():
     parser.add_argument("--verified-terminal",action="store_true",
                         help="仅适用于厂家已确认支持 PC 终端 0x21040001 心跳的固件")
     modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--dashboard", "--gamepad", dest="gamepad", action="store_true",
+                       help="实时数据看板，内含电脑手柄，默认通过 TCP 106 控制")
     modes.add_argument("--read-only", action="store_true", help="只读监测，不启动运动控制线程")
     modes.add_argument("--posture-only", action="store_true", help="仅开放现场确认的单次起立、趴下及紧急停止")
     modes.add_argument("--tcp-posture", action="store_true", help="通过导航主机分开请求起立和趴下")
-    modes.add_argument("--full-control", action="store_true", help="开发用完整控制模式，行走未做实机验证")
+    modes.add_argument("--full-control", action="store_true", help="开发用独立控制模式，默认选择 UDP")
     args = parser.parse_args()
-    if not (args.full_control or args.posture_only or args.tcp_posture):
+    if not (args.gamepad or args.full_control or args.posture_only or args.tcp_posture):
         args.read_only = True
     if args.tcp_posture:
         if args.verified_terminal:
@@ -587,9 +643,13 @@ def main():
                 state = json.loads(client.getresponse().read())["motion"]
                 mode = "monitor" if state.get("read_only") else "posture" if state.get("posture_only") else "full"
             requested = "monitor" if args.read_only else "posture" if args.posture_only else "full"
-            profile = "tcp-posture" if args.tcp_posture else "terminal" if args.verified_terminal else "standard"
+            profile = KEYBOARD_PROFILE if args.gamepad else "tcp-posture" if args.tcp_posture else "terminal" if args.verified_terminal else "standard"
             if mode != requested or (health.getheader("X-X30-Client") or "standard") != profile:
                 current = {"monitor":"只读监测","posture":"仅起卧","full":"完整控制"}.get(mode,"未知")
+                if args.gamepad and health.getheader("X-X30-Client") in ("unified","unified-keys","unified-keys-v2"):
+                    print("旧版看板仍在运行。请先停步并确认机身已停稳，再在原看板窗口按 Ctrl+C。")
+                    print("关闭旧页面，再双击 X30-Posture.cmd 加载键盘版。")
+                    raise SystemExit(1)
                 print("8765 已有服务，当前模式为「"+current+"」。未切换模式。")
                 print("先确认机器狗已安全停止。只读或仅起卧服务关闭全部看板页面后等待 45 秒，完整控制服务解除使能后在原窗口按 Ctrl+C。然后重新启动。")
                 raise SystemExit(1)
@@ -598,7 +658,8 @@ def main():
         return
     with server:
         hub = server.hub = Console(read_only=args.read_only, posture_only=args.posture_only,
-                                   client_profile=args.verified_terminal, tcp_posture=args.tcp_posture)
+                                   client_profile=args.verified_terminal, tcp_posture=args.tcp_posture,
+                                   gamepad=args.gamepad)
         hub.start()
         print("X30 本机看板", ORIGIN, "   结束服务请按 Ctrl+C，操作前请先停车并解除使能。", flush=True)
         try:

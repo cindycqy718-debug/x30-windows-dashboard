@@ -55,6 +55,10 @@
     <div class="scale"><span id="lo">−0.3 m</span><b></b><span id="hi">4.1 m</span></div>
    </div>
   </article>
+  <article class="panel" id="overviewGas" aria-label="六路实时气体监测">
+   <div class="gasCaption"><b>环境气体</b><span id="overviewGasTime">等待仪器</span></div>
+   <div id="overviewGasValues"></div>
+  </article>
   <article id="imu" class="panel compact">
     <div class="head"><h2><i data-icon="Activity"></i>惯性测量 <em>IMU</em></h2><span class="frequency" id="imuHz">—</span><div class="push"></div>
     <div class="tabs" id="imuTabs"><button class="on" data-value="rpy_deg">姿态角</button><button data-value="omega_rad_s">角速度</button><button data-value="acc_m_s2">加速度</button></div></div>
@@ -84,19 +88,25 @@
     <div class="notice"><i data-icon="ShieldCheck"></i><div>本页仅发起卧或软急停请求。趴下时机器狗可能短暂踏步或挪脚。请确认四腿周围无人、已离桩断充、手柄居中且急停可用。动作未确认时勿重复点击。</div></div>
    </div>
    <div class="drive">
-    <div><select id="channel" aria-label="电脑控制通道" disabled><option value="udp">手动直连 · UDP 103</option><option value="tcp">导航主机 · TCP 106</option></select>
-    <button id="enable" class="primary" disabled><i data-icon="LockKeyhole"></i><span>启用实机控制</span></button>
-    <p id="reason">正在核对实机状态</p></div>
+    <div><div class="pilotState"><span id="pilotPose">等待机身</span><span id="pilotSource">电脑手柄</span>
+    <select id="channel" aria-label="电脑控制通道" disabled><option value="tcp">电脑手柄 · TCP 106</option><option value="udp">手动直连 · UDP 103</option></select></div>
+    <div id="walkStages" hidden><span>起立</span><span>力控站立</span><span>踏步</span></div>
+   </div>
     <div class="line"><div class="row"><h3>机身动作</h3><span id="mode">—</span></div>
-    <div class="acts"><button data-action="stand" disabled><i data-icon="ArrowUpFromLine"></i>站立</button><button id="force" data-action="force" hidden disabled>力控</button><button data-action="step" disabled><i data-icon="Footprints"></i>踏步</button><button data-action="lie" disabled><i data-icon="ArrowDownToLine"></i>趴下</button></div></div>
-    <div class="line"><div class="row"><h3>方向控制</h3><span>按住移动 · 松开清零</span></div>
+    <div class="acts"><button data-action="stand" disabled><i data-icon="ArrowUpFromLine"></i>起立</button><button id="enable" class="primary" disabled><i data-icon="Footprints"></i><span>开始运动</span></button><button id="force" data-action="force" disabled>力控</button><button id="stepButton" data-action="step" disabled><i data-icon="Footprints"></i>开始运动</button><button data-action="lie" disabled><i data-icon="ArrowDownToLine"></i>趴下</button></div>
+    <p id="reason" role="status">正在核对实机状态</p></div>
+    <div class="line"><div class="row"><h3>方向控制</h3><span>WASD 平移 · ← → 转向</span></div>
      <div class="pad" id="pad"></div>
-     <button id="stop" disabled><i data-icon="CircleStop"></i>停止运动 <kbd>Space</kbd></button></div>
+     <div class="brakes">
+      <button id="stop" disabled><i data-icon="CircleStop"></i>停步 <kbd>Space</kbd></button>
+      <button id="padEstop" disabled title="一键请求软急停，机身可能迅速趴落"><i data-icon="OctagonAlert"></i>软急停</button>
+     </div></div>
     <div class="line tune"><div class="row"><h3>前后速度</h3><b><span id="target">—</span> m/s</b></div>
     <input id="range" type="range" min="5" max="20" step="1" value="5" aria-label="前后速度" disabled>
-    <div class="row"><span>0.05</span><span>0.20 m/s</span></div>
-    <p id="caps">横移上限 0.08 m/s</p></div>
-    <div class="notice"><i data-icon="ShieldCheck"></i><div id="caution">保留手柄与机身急停。松开方向键仍可能踏步，停车请按「停止运动」。</div></div>
+    <p id="caps">横移上限 0.08 m/s</p>
+    <p id="bodySpeed" title="机身坐标系下的侧向速度和偏航角速度，由 .105 的 /leg_odom 返回">等待机身速度</p></div>
+    <div id="quickHistory" class="poseCard" hidden><span>最近一次单次起卧</span><b id="quickResult"></b><p id="quickTrace"></p><p id="quickDetail"></p></div>
+    <div class="notice"><i data-icon="ShieldCheck"></i><div id="caution">松开清零，空格停步。软急停可能使机身迅速趴落，断网时请使用机身急停。</div></div>
    </div>
   </article>
  </div>
@@ -158,15 +168,15 @@
 </main>
 <dialog id="poseConfirm"><div class="head"><h2>确认实机动作</h2></div>
  <div class="dialogBody"><p id="poseAsk"></p><p>请确认机身和四腿周围已清空，已拔充电器，现场可随时用手柄或机身急停接管。只发一次，不自动重复。</p>
- <div class="dialogActions"><button id="poseCancel" class="outline" autofocus>取消</button><button id="poseSend" class="primary" disabled>确认</button></div></div></dialog>
-<dialog id="confirm"><div class="head"><h2><i data-icon="TriangleAlert"></i>启用实机运动控制</h2><div class="push"></div><button class="icon" id="close"><i data-icon="X"></i></button></div>
- <div class="dialogBody"><p>接下来的站立、踏步、方向和趴下操作会向真实 X30 发送运动指令，可能切换控制模式。启用本身不会让它动作。</p>
- <p>首次试动请使用适配调试架，周围留出 5 米净空，安排专人监护并准备好机身急停。断网时网页可能无法停车，不能依靠网页软急停保障安全。</p>
- <p id="steps">先站立，确认稳定后再踏步。松开方向键只清零速度。停止运动、切换窗口或授权到期后需重新启用。</p>
+ <div class="dialogActions"><button id="poseEmergency" hidden disabled>软急停</button><button id="poseCancel" class="outline" autofocus>取消</button><button id="poseSend" class="primary" disabled>确认</button></div></div></dialog>
+<dialog id="confirm"><div class="head"><h2><i data-icon="TriangleAlert"></i><span id="confirmTitle">开始运动</span></h2><div class="push"></div><button class="icon" id="close"><i data-icon="X"></i></button></div>
+ <div class="dialogBody"><p id="confirmInfo"></p>
+ <p>现场目视操作，确认已离桩并拔下充电线，运动区域无人、无障碍。软急停可能使机身迅速趴落，断网时无法保证送达，请保留独立的机身急停。</p>
+ <p id="steps">松开方向键清零速度，空格停步。</p>
  <p id="armStatus" role="status"></p>
  <label id="manualLabel" hidden><input type="checkbox" id="manualAgree">我在现场目视操作，已核对机身状态和周围环境。已离桩、已拔充电器，普通行走步态、正常身高，手柄居中。直连无导航避障保证，动作未确认时不重复点击。</label>
- <label><input type="checkbox" id="agreed">已确认现场安全、机端失联保护有效，没有其他控制端下发指令。</label>
- <div class="dialogActions"><button id="cancel" class="outline">取消</button><button id="arm" class="primary" disabled>确认启用 · 120 秒</button></div></div>
+ <label id="agreement"><input type="checkbox" id="agreed">已确认现场安全、机端失联保护有效，没有其他控制端下发指令。</label>
+ <div class="dialogActions"><button id="armEmergency" hidden disabled>软急停</button><button id="cancel" class="outline" autofocus>取消</button><button id="arm" class="primary" disabled>确认启用</button></div></div>
 </dialog>
 <div id="toast" hidden role="status"></div>
 </body></html>

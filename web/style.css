@@ -281,3 +281,158 @@ body:has(#banner:not([hidden])) .board{height:max(660px,calc(100dvh - 280px))}
 @media(max-width:1140px){#gasReadings{grid-template-columns:repeat(3,minmax(0,1fr))}}
 @media(max-width:600px){#gasReadings{grid-template-columns:repeat(2,minmax(0,1fr));gap:7px}#gasReadings>div{padding:8px 10px}}
 @media(max-width:550px){#payloadPanel .head{gap:6px;padding-inline:10px}#payloadPanel .head svg{display:none}#envRefresh{padding-inline:7px!important}.envBody{padding-inline:12px}}
+
+/* The centre tracks held input, not robot motion. */
+#control .drive{
+  min-height:0;scrollbar-width:thin;scrollbar-color:#365268 transparent;
+  background:linear-gradient(180deg,#1b354655,transparent 145px);
+  --key-height:clamp(48px,5.7vh,68px);
+}
+#control .drive>div{min-width:0;flex-shrink:0}
+.pilotState{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px}
+#pilotPose{font-size:15px;font-weight:600;color:#d9f8fb}
+#pilotSource{font-size:12px;color:#a4bdd3;text-align:right;overflow-wrap:anywhere}
+.drive #reason{min-height:2.9em;overflow-wrap:anywhere}
+#bodySpeed{color:#95cfda;font-variant-numeric:tabular-nums}
+body:not(.widen) .top{position:sticky;top:0}
+@media(min-width:1001px){
+  #control .drive{gap:8px;padding:10px 14px}
+  .drive #reason{min-height:1.5em}
+  #control .line{padding-top:7px}
+  #control .notice{font-size:11px;line-height:1.5;padding:6px 8px}
+  #control .tune p{font-size:11px;margin-top:3px}
+  #control .tune input{margin-top:4px}
+  #control .acts,#control .pad{margin-top:6px}
+}
+.drive .acts{grid-template-columns:repeat(4,minmax(0,1fr));gap:5px}
+.drive .acts button{padding-inline:2px;min-width:0;gap:3px}
+.drive .acts button svg.ic{display:none}
+.drive .acts button.engaged{
+  opacity:1;color:#78f2d0;background:#123831;border-color:#307864;
+  box-shadow:inset 0 -2px #49d5ab;
+}
+.drive #pad{
+  grid-template-columns:repeat(3,minmax(0,1fr));
+  grid-template-areas:"ccw up cw" "left core right" ". down .";
+  gap:6px;max-width:332px;margin-inline:auto;isolation:isolate;
+}
+#pad [data-dir=forward]{grid-area:up}
+#pad [data-dir=back]{grid-area:down}
+#pad [data-dir=left]{grid-area:left}
+#pad [data-dir=right]{grid-area:right}
+#pad [data-dir=turn_left]{grid-area:ccw;border-top-left-radius:25px}
+#pad [data-dir=turn_right]{grid-area:cw;border-top-right-radius:25px}
+#control .drive #pad button{
+  height:var(--key-height);min-width:0;gap:1px;line-height:1.2;font-size:12px;
+  background:linear-gradient(#203448,#172838);box-shadow:inset 0 1px #ffffff0d,0 2px 0 #07101a;
+  transition:background-color .1s,color .1s,border-color .1s;
+}
+#pad button svg.ic{width:19px;height:19px}
+#pad button kbd{font:600 11px var(--mono);left:6px;top:5px;color:inherit}
+#pad [data-dir^=turn_] kbd{top:auto;bottom:5px}
+#pad [data-dir=turn_right] kbd{left:auto;right:6px}
+#control .drive #pad button:disabled{opacity:1;color:#8298ad;background:#152433}
+#control .drive #pad [data-dir^=turn_]:not(:disabled){
+  color:#c0daff;border-color:#486d98;background:linear-gradient(#223c5b,#162c46);
+}
+#control .drive #pad button:enabled:hover{border-color:var(--aqua);color:#fff}
+#control .drive #pad button.holding:enabled{
+  background:var(--aqua);color:#09292d;border-color:#83ffed;
+  box-shadow:0 0 14px #26e1cf52,inset 0 2px 3px #008b7a4d;transform:translateY(1px);
+}
+#pad .padCore{
+  grid-area:core;place-self:center;width:min(78%,calc(var(--key-height) - 2px));
+  aspect-ratio:1;position:relative;border-radius:50%;pointer-events:none;
+  background:radial-gradient(circle,#182e40 46%,#081724 48% 59%,transparent 60%),
+    repeating-conic-gradient(#4c667a 0deg 3deg,transparent 3deg 15deg);
+  box-shadow:0 0 0 1px #2f4557,inset 0 0 0 1px #0b1c2a;
+}
+#pad .padCore::after{
+  content:"";position:absolute;inset:39%;border-radius:50%;background:#6a8298;
+  transition:transform .08s;transform:translate(var(--dx,0),var(--dy,0));
+}
+#pad:has(.holding) .padCore::after{background:var(--aqua);box-shadow:0 0 8px #4bf9d3}
+#pad:has(.holding[data-dir=left]) .padCore{--dx:-66%}
+#pad:has(.holding[data-dir=right]) .padCore{--dx:66%}
+#pad:has(.holding[data-dir=forward]) .padCore{--dy:-66%}
+#pad:has(.holding[data-dir=back]) .padCore{--dy:66%}
+#pad:has(.holding[data-dir=turn_left]) .padCore{--dx:-48%;--dy:-48%}
+#pad:has(.holding[data-dir=turn_right]) .padCore{--dx:48%;--dy:-48%}
+.drive .brakes{display:grid;grid-template-columns:1.35fr 1fr;gap:8px;margin-top:12px}
+.drive .brakes #stop,.drive .brakes #padEstop{
+  margin:0;height:42px;min-width:0;padding:0 4px;gap:5px;font-size:13px;font-weight:650;
+}
+.brakes #stop kbd{margin:0;font-size:11px}
+#padEstop{color:#fff;background:#b32d40;border:1px solid #f26979}
+#padEstop:not(:disabled):hover{color:#fff;background:#ce3748}
+#padEstop:disabled{color:#ca8d94;background:#371e28;border-color:#643441}
+@media(min-width:1001px) and (max-width:1460px), (max-width:360px){
+  .brakes #stop svg.ic{display:none}
+  .drive .brakes #stop,.drive .brakes #padEstop{gap:3px;font-size:12px}
+}
+@media(min-width:1001px) and (max-height:820px){
+  #control .drive{--key-height:44px}
+  .pilotState{margin-bottom:4px}
+  .drive .brakes{margin-top:8px}
+  .drive .brakes #stop,.drive .brakes #padEstop{height:37px}
+}
+@media(max-width:1000px){
+  #control .drive{--key-height:65px}
+  .board:has(#enable.armed) .brakes #stop{position:static}
+}
+
+/* Keep the live gas readings in view during operation. */
+#overviewGas{grid-area:air;display:flex;align-items:center;padding:6px 0}
+.gasCaption{display:grid;padding-inline:14px;font-size:12px}
+.gasCaption span{font:11px var(--mono);color:var(--dim);margin-top:3px}
+#overviewGasValues{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));flex:1}
+#overviewGasValues>div{display:flex;align-items:baseline;justify-content:center;gap:5px;border-left:1px solid var(--line)}
+#overviewGasValues span{color:#c2d5e7;font-size:12px}
+#overviewGasValues b{color:var(--aqua);font:600 17px var(--mono)}
+#overviewGasValues small{margin:0;font-size:10px}
+#overviewGasValues .warn{background:#49202a;border-radius:6px}
+#overviewGasValues .warn b{color:var(--red)}
+#quickHistory{font-size:13px;gap:3px;padding:10px;overflow-wrap:anywhere}
+#quickHistory p{margin:0}
+#poseEmergency,#armEmergency{background:#a92337;color:white;margin-right:auto;height:38px}
+#walkStages{display:grid;grid-template-columns:1fr 1.4fr 1fr;margin:4px 0 10px;gap:4px;text-align:center}
+#walkStages span{color:#96adc2;font-size:12px;padding:4px;border-bottom:2px solid #32485d}
+#walkStages[data-stage=rise] span:first-child,
+#walkStages[data-stage=force] span:nth-child(2),
+#walkStages[data-stage=moving] span:last-child{border-color:var(--aqua);color:var(--aqua);background:#15343d;border-radius:5px 5px 0 0}
+.pilotState{flex-wrap:wrap}
+#control:not(.walk) .acts #enable{order:-1;grid-column:1/-1}
+#control .acts #enable:enabled{color:#082228;background:var(--aqua);border-color:var(--aqua)}
+#control.walk .acts{grid-template-columns:1fr 1.48fr 1fr}
+#control.walk .acts #enable.armed{background:#ffbe69;color:#2b1906;border-color:#ffd69a}
+#control.walk .acts #enable.armed:enabled:hover{background:#ffd59b}
+#control.walk #walkStages{margin-bottom:0}
+#control.walk #reason{margin:8px 0 0}
+#control.walk .acts button{white-space:nowrap}
+#control.walk .acts #enable svg.ic{display:none}
+#control.walk .acts button svg.ic{display:block}
+#control.walk .drive>div:first-child{display:flex;flex-direction:column}
+#control.walk .pilotState{margin-bottom:0}
+#control.walk #channel{width:auto;max-width:66%;height:27px;margin:0;font-size:12px;padding:1px 4px}
+#control.walk .pilotState{flex-wrap:nowrap}
+#control.walk #reason{min-height:2.85em}
+#control.walk #enable.armed{opacity:1}
+#pad [data-dir^=turn_] kbd{font-size:16px;line-height:1.1}
+#control .drive #pad button:disabled kbd{color:#91a8ba}
+@media(min-width:1001px){
+ .board{grid-template-areas:'cam lidar drive' 'air air drive' 'imu joints drive';
+  grid-template-rows:minmax(264px,1.55fr) auto minmax(212px,1fr)}
+}
+@media(max-width:1350px){
+ #overviewGasValues>div{display:grid;grid-template-columns:auto auto;gap:1px 5px}
+ #overviewGasValues span{grid-column:1/-1;font-size:11px}
+ #overviewGasValues b{font-size:15px}
+}
+@media(min-width:761px) and (max-width:1000px){
+ .board,.board:has(#posturePanel:not([hidden])){grid-template-areas:'cam lidar' 'air air' 'drive drive' 'imu joints';grid-template-rows:max(330px,38vw) auto auto 245px}
+}
+@media(max-width:760px){
+ #overviewGas{display:block}
+ .gasCaption{display:flex;justify-content:space-between}
+ #overviewGasValues{grid-template-columns:repeat(3,1fr);row-gap:8px;margin-top:6px}
+}

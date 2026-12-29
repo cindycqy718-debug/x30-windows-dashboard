@@ -295,6 +295,48 @@ def _history_csv(key, frames):
     return out.getvalue().encode("utf-8")
 
 
+class StepVelocity:
+    """Signed body velocity while stepping, using the source clock, not UI polls."""
+    WINDOW = .96
+
+    def __init__(self):
+        self.samples = collections.deque(maxlen=800)
+
+    def add(self, obj, recv):
+        stamp = obj.get("stamp_ns")
+        if obj.get("child_frame") != "base_link" or type(stamp) is not int or stamp <= 0:
+            self.samples.clear()
+            return
+        t = stamp * 1e-9
+        q = self.samples
+        if q and (not 0 < t-q[-1][0] < .10 or not 0 <= recv-q[-1][1] < .15):
+            q.clear()
+        q.append((t, recv, *obj["linear"][:2], obj["angular"][2]))
+        while len(q) > 1 and q[1][0] <= t-self.WINDOW:
+            q.popleft()
+
+    def value(self):
+        q = self.samples
+        if len(q) < 20 or q[-1][0]-q[0][0] < self.WINDOW-.001:
+            return None
+        # A triangular window suppresses alternating footfall motion. Weight by
+        # source time so a batch of ROS messages does not skew the estimate.
+        end = q[-1][0]
+        prev = end-self.WINDOW
+        total = x = y = z = 0.
+        for t, _, vx, vy, wz in q:
+            if t <= prev:
+                continue
+            age = end-(t+prev)/2
+            w = min(age, self.WINDOW-age) * (t-prev)
+            total += w
+            x += vx*w
+            y += vy*w
+            z += wz*w
+            prev = t
+        return (x/total, y/total, z/total) if total > 0 else None
+
+
 class SensorHub:
     """One shared subscription per topic for all local HTTP clients."""
 
@@ -309,6 +351,7 @@ class SensorHub:
         self._history = {k: collections.deque(maxlen=HISTORY_LIMIT) for k in self._enabled}
         self._events = {}
         self._seq_reset = {}
+        self._step_velocity = StepVelocity()
         self._lidar_change = threading.Event()
         self._lock = threading.RLock()
         self._directory = threading.Lock()
@@ -431,6 +474,9 @@ class SensorHub:
                     result[key]["last_event"] = dict(value=value, pc_ms=pc_ms,
                         age_ms=max(0, int((now-stamp)*1000)))
             result["lidar"]["target_hz"] = self._lidar_hz
+            result["odom"]["step_velocity"] = (self._step_velocity.value()
+                if result["odom"]["online"] and result["state"]["online"]
+                and result["state"]["data"].get("value") == 4 else None)
             for key, enabled in self._enabled.items():
                 result[key]["enabled"] = enabled
                 frames = self._history[key]
@@ -493,6 +539,10 @@ class SensorHub:
             if self._stopped.is_set() or (key == "lidar" and self._lidar_change.is_set()):
                 return
             entry = self._samples[key]
+            if key == "state" and obj.get("value") != 4:
+                self._step_velocity.samples.clear()
+            if key == "odom" and (self._samples["state"]["data"] or {}).get("value") == 4:
+                self._step_velocity.add(obj, recv)
             if key in ("errors", "lidar_errors"):
                 # A quiet event stream does not confirm clearance. Keep the
                 # last event separate from current samples across reconnects.
@@ -547,6 +597,8 @@ class SensorHub:
                         return
                     self._history[key].clear()
                 self._samples[key].update(connected=True)
+                if key in ("state", "odom"):
+                    self._step_velocity.samples.clear()
                 if is_event:
                     # A successful handshake starts a new event subscription.
                     # No prior connection error or event is current on this one.

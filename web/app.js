@@ -37,7 +37,7 @@ function badge(id,ok,label,fallback='未连接'){
   el(id).classList.toggle('yes',!!ok); set(id,ok?label:fallback);
 }
 function expand(node){
-  if(lease) return toast('请先解除使能，再放大画面');
+  if(lease) return toast('请先停步，再放大画面');
   all('.media').forEach(n=>{
     n.classList.toggle('wide',n===node);
     const b=n.querySelector('.expand');
@@ -335,6 +335,20 @@ el('gasQuick').onclick=()=>{
 };
 function gasSummary(g){
   const rows=g?.online?g.channels:[];
+  set('overviewGasTime',rows.length?pcTime(g.pc_ms):g?.age_ms!=null?'数据过期':'等待仪器');
+  const slots=el('overviewGasValues');
+  const sampleKey=rows.length?String(g.pc_ms):'empty';
+  if(slots.dataset.frame!==sampleKey){
+    slots.dataset.frame=sampleKey;
+    slots.innerHTML=gasSlot.map((name,i)=>{
+      const a=g?.transport==='gas_client'?rows.find(x=>x.name===name):rows[i];
+      const key=a?.name||name;
+      const warning=a&&(a.alarm!==0||a.value==null);
+      return '<div class="'+(warning?'warn':'')+'"><span>'+safe(gasFormula[key]||key)+'</span><b>'+
+        (a?.approximate&&a.value!=null?'≈ ':'')+safe(a?fmt(a.value,a.decimals):'—')+
+        '</b><small>'+safe(a?.unit||'')+'</small></div>';
+    }).join('');
+  }
   const alerts=rows.filter(x=>x.alarm!==0||x.value==null);
   const names=alerts.map(x=>x.name).join(' / ');
   const recent=g?.recent_alarm?.length;
@@ -469,19 +483,20 @@ el('raw').onclick=el('save').onclick=()=>{
 
 // Authorization belongs to this page only. Never restore a lease on reload.
 const directions=[
-  ['q','turn_left','左转','RotateCcw'],['w','forward','前进','ArrowUp'],['e','turn_right','右转','RotateCw'],
-  ['a','left','左移','ArrowLeft'],['s','back','后退','ArrowDown'],['d','right','右移','ArrowRight']
+  ['ArrowLeft','turn_left','左转','RotateCcw','←'],['KeyW','forward','前进','ArrowUp','W'],['ArrowRight','turn_right','右转','RotateCw','→'],
+  ['KeyA','left','左移','ArrowLeft','A'],['KeyS','back','后退','ArrowDown','S'],['KeyD','right','右移','ArrowRight','D']
 ];
-el('pad').innerHTML=directions.map(([key,dir,label,img])=>'<button data-key="'+key+'" data-dir="'+dir+
-  '" disabled><kbd>'+key.toUpperCase()+'</kbd>'+icon(img)+label+'</button>').join('');
+el('pad').innerHTML=directions.map(([key,dir,label,img,cap])=>'<button data-key="'+key+'" data-dir="'+dir+
+  '" aria-keyshortcuts="'+(key.startsWith('Key')?cap:key)+'" disabled><kbd>'+cap+'</kbd>'+icon(img)+label+'</button>').join('')+
+  '<span class="padCore" aria-hidden="true"></span>';
 const pads=all('#pad button'), poses=all('[data-action]');
 let lease='', seq=0, held=null, armAt=0, lastSpeed=null, editing=false, tickBusy=false, arming=false;
-let commandBusy=0;
+let commandBusy=0, braking=null, beginIntent=null;
 function clearHold(){
   held=null; pads.forEach(b=>b.classList.remove('holding'));
 }
 function lock(){
-  lease=''; clearHold(); poses.concat(pads).forEach(b=>b.disabled=true);
+  lease=''; braking=null;beginIntent=null;clearHold(); poses.concat(pads).forEach(b=>b.disabled=true);
 }
 async function send(action,args={},quiet=false){
   const mine=lease;
@@ -496,14 +511,14 @@ async function send(action,args={},quiet=false){
     const r=await post(action,payload,['zero','disarm','stop','estop'].includes(action));
     if(!r.ok){
       if(r.superseded&&mine===lease&&payload.seq<seq&&
-          (action==='heartbeat'||(action==='move'&&!held)))return r;
+          (action==='heartbeat'||(action==='move'&&(!held||payload.seq<latest?.motion?.release_seq))))return r;
       if(mine&&mine===lease&&['move','zero','heartbeat'].includes(action))disarm();
       toast(r.message);
     }else if(!quiet)toast(r.message);
     return r;
   }catch(e){
     if(mine&&lease===mine)lock();
-    toast('通信异常，请用手柄确认机身状态'); return null;
+    toast('通信异常，不能确认停步，请现场核实并按需使用机身急停'); return null;
   }finally{if(pausesTick)commandBusy--;}
 }
 function disarm(){
@@ -519,22 +534,62 @@ window.addEventListener('blur',offFocus);
 window.addEventListener('pagehide',offFocus);
 document.addEventListener('visibilitychange',()=>{if(document.hidden){offFocus();resetMedia();}});
 function release(key){
+  if(braking?.next?.key===key)braking.next=null;
   if(!held||held.key!==key)return;
-  clearHold();if(lease)send('zero',{},true);
+  clearHold();
+  if(lease){
+    if(latest?.motion?.keyboard)braking={seq:seq+1,mine:lease,next:null};
+    send('zero',{},true);
+  }
+}
+function continueTurn(m,owner){
+  if(!braking)return;
+  if(!owner||braking.mine!==lease||m.pose!==4||!m.keyboard||
+      (m.pending&&m.pending!=='zero')||current!=='overview'||document.hidden||!document.hasFocus()){
+    braking=null;return;
+  }
+  // An older status poll cannot authorize the next direction.
+  if(m.release_seq!==braking.seq||!m.allowed.includes('move')||commandBusy)return;
+  const next=braking.next;
+  braking=null;
+  if(!next)return;
+  if(performance.now()-next.at<1000)hold(next.button,next.key);
+  else toast('换向等待过久，请松开方向键再按');
 }
 async function heartbeat(){
   if(!lease||tickBusy||commandBusy)return;
   if(document.hidden||!document.hasFocus()||performance.now()-lastOK>450){disarm();return;}
+  // Keep an OS key repeat separate from our own periodic network ticks.
+  if(held?.keyAt!=null&&performance.now()-held.keyAt>1800){
+    disarm();toast('未检测到持续按键，已请求停步。请检查 Windows 键盘重复设置。');return;
+  }
   tickBusy=true;
   try{
-    if(held)await send('move',{direction:held.dir},true);
+    if(held){
+      const intent={direction:held.dir};
+      if(held.newPress){intent.keyInput=true;held.newPress=false;}
+      await send('move',intent,true);
+    }
     else await send('heartbeat',{},true);
   } finally {tickBusy=false;}
 }
 setInterval(heartbeat,90);
 function hold(b,key){
-  if(!b||!lease||b.disabled||held||current!=='overview'||!document.hasFocus()||el('confirm').open)return;
-  held={key,dir:b.dataset.dir};b.classList.add('holding');heartbeat();
+  if(!b||!lease||current!=='overview'||!document.hasFocus()||document.hidden||
+     el('confirm').open||el('poseConfirm').open||performance.now()-lastOK>450)return;
+  if(typeof key==='string'&&latest?.motion?.keyboard){
+    if(held&&typeof held.key==='string'&&held.key!==key)release(held.key);
+    if(braking){
+      braking.next={button:b,key,at:performance.now()};
+      return;
+    }
+  }
+  if(b.disabled||held||commandBusy||braking)return;
+  held={key,dir:b.dataset.dir};
+  if(typeof key==='string'&&latest?.motion?.keyboard){
+    held.keyAt=performance.now();held.newPress=true;
+  }
+  b.classList.add('holding');heartbeat();
 }
 for(const b of pads){
   b.onpointerdown=e=>{
@@ -551,55 +606,101 @@ for(const b of pads){
 }
 window.addEventListener('keydown',e=>{
   if(e.key==='Escape'){if(lease)disarm();if(document.body.classList.contains('widen'))expand(null);return;}
-  if(!lease||e.altKey||e.metaKey||e.ctrlKey||current!=='overview')return;
+  if(e.altKey||e.metaKey||e.ctrlKey||current!=='overview')return;
   if(e.code==='Space'){
+    const starting=arming&&!!beginIntent;
+    const stepping=latest?.motion?.keyboard&&latest.motion.pose===4&&latest.motion.pending!=='lie';
+    if(!lease&&!starting&&!stepping)return;
     e.preventDefault();
-    if(!e.repeat){
-      if(el('stop').disabled)toast('当前不能发送停步，请用手柄现场确认');
-      else el('stop').click();
-    }
+    if(e.repeat)return;
+    if(el('stop').disabled)toast('当前不能发送停步，请现场确认');
+    else if(starting){
+      el('confirm').close();
+      send('stop');
+    }else el('stop').click();
     return;
   }
+  if(!lease)return;
   if(e.isComposing||e.shiftKey||e.target?.closest?.('input,select,textarea,[contenteditable]'))return;
-  const b=pads.find(btn=>e.code==='Key'+btn.dataset.key.toUpperCase());
-  if(b){e.preventDefault();if(!e.repeat)hold(b,e.code);}
+  const b=pads.find(btn=>e.code===btn.dataset.key);
+  if(!b)return;
+  e.preventDefault();
+  if(!e.repeat)hold(b,e.code);
+  else if(e.isTrusted&&braking?.next?.key===e.code){
+    braking.next.at=performance.now();
+  }
+  else if(e.isTrusted&&held?.key===e.code&&held.keyAt!=null){
+    held.keyAt=performance.now();held.newPress=true;
+  }
 });
 window.addEventListener('keyup',e=>release(e.code));
-for(const b of poses)b.onclick=()=>{if(lease&&!b.disabled)send(b.dataset.action);};
+for(const b of poses)b.onclick=()=>{
+  if(b.disabled||commandBusy||held||!document.hasFocus()||performance.now()-lastOK>450)return;
+  if(lease)send(b.dataset.action);
+  else if(['stand','lie'].includes(b.dataset.action))askPose(b.dataset.action);
+};
 el('stop').onclick=()=>{
   if(lease||window.confirm('将向真实 X30 发送停止运动命令，可能切换控制模式。确认现场需要停车？'))send('stop');
 };
-el('estop').onclick=()=>{
-  if(lease||window.confirm('软急停可能使机身失去支撑。确认发生紧急情况，并立即向 X30 发送软急停？'))send('estop');
+el('armEmergency').onclick=el('poseEmergency').onclick=el('padEstop').onclick=el('estop').onclick=()=>{
+  if(el('estop').disabled)return;
+  if(el('confirm').open)el('confirm').close();
+  if(el('poseConfirm').open)el('poseConfirm').close();
+  if(!latest?.motion?.posture_only||window.confirm('软急停可能使机身失去支撑。确认发生紧急情况，并立即向 X30 发送软急停？')){
+    el('padEstop').disabled=el('estop').disabled=true;
+    send('estop');
+  }
 };
 el('enable').onclick=()=>{
-  if(lease)return disarm();
-  if(channelBusy||arming)return;
+  if(lease){
+    if(!latest?.motion?.keyboard)return disarm();
+    if(el('enable').disabled)return;
+    el('enable').disabled=true;
+    return send('stop');
+  }
+  if(channelBusy||arming||poseSending||!latest?.motion)return;
   if(performance.now()-lastOK>450)return toast('看板状态更新延迟，请等待最新机身反馈');
+  const m=latest.motion;
+  if(m.keyboard&&!m.allowed.includes('begin'))return;
+  beginIntent=m.keyboard?{epoch:m.quick.epoch,session:latest.session}:null;
+  set('confirmTitle',beginIntent?'开始运动':'启用实机运动控制');
+  const stepInfo='continuous_step' in m?'确认后将持续原地踏步。松开方向键会继续踏步，点「停止运动」或按空格才结束。':'确认后机器狗将原地踏步。';
+  set('confirmInfo',beginIntent?stepInfo+'请保持目视，等显示「可以移动」后再按键。手动操控不保证自动避障。':'启用后，机身动作和方向键会向真实 X30 发送指令。启用本身不会让它动作。');
+  set('arm',beginIntent?'确认开始运动':'确认启用');
+  el('armEmergency').hidden=!beginIntent;
+  el('agreement').hidden=!!beginIntent;
   el('manualLabel').hidden=channel!=='udp';el('manualAgree').checked=false;
-  set('steps',channel==='udp'?'站立后按机身反馈选择力控或踏步，已在力控时无需再点力控。进入踏步后按住方向键，松开只请求清零速度，按空格请求停步。':'先站立，确认稳定后再踏步。松开方向只清零速度，停止运动后需重新启用。');
+  set('steps','W/S 前后，A/D 横移，←/→ 转向。松开方向键清零，空格停步。');
   el('agreed').checked=false;el('arm').disabled=true;el('confirm').showModal();updateConfirm(latest.motion);
 };
 el('cancel').onclick=el('close').onclick=()=>el('confirm').close();
 function updateConfirm(m){
+  if(beginIntent){
+    el('armEmergency').disabled=!m.allowed.includes('estop');
+    const valid=m.keyboard&&m.allowed.includes('begin')&&m.quick?.epoch===beginIntent.epoch&&latest.session===beginIntent.session;
+    el('arm').disabled=arming||!valid;
+    set('armStatus',arming?'正在请求开始运动':valid?'':m.reason||'机身状态已变化，请重新确认');
+    if(!arming&&!valid)el('confirm').close();
+    return;
+  }
   const reason=m.reason||'等待机身状态更新';
   set('armStatus',arming?'正在确认本页控制权':m.allowed.includes('arm')?
-      (channel==='udp'?'手动直连 192.168.1.103:43893 · 雷达事件仅提示':''):'当前无法启用 · '+reason);
+      (channel==='udp'?'手动直连 192.168.1.103:43893 · 雷达事件仅提示':'TCP 192.168.1.106:30000 · 手动操控，无自动绕障保证'):'当前无法启用 · '+reason);
   el('arm').disabled=arming||!m.allowed.includes('arm')||!el('agreed').checked||(channel==='udp'&&!el('manualAgree').checked);
 }
 el('agreed').onchange=el('manualAgree').onchange=()=>{if(latest)updateConfirm(latest.motion);};
 el('arm').onclick=async()=>{
-  if(channelBusy||!el('agreed').checked||!el('confirm').open)return;
+  if(channelBusy||(!beginIntent&&!el('agreed').checked)||!el('confirm').open)return;
   if(!document.hasFocus()||performance.now()-lastOK>450)return toast('请保持本页在前台，等待最新机身反馈');
   if(el('arm').disabled||arming)return;
   arming=el('arm').disabled=true;
-  const r=await send('arm',{confirmed:true,manualConfirmed:channel==='udp'&&el('manualAgree').checked});
+  const r=beginIntent?await send('begin',{confirmed:true,...beginIntent}):await send('arm',{confirmed:true,manualConfirmed:channel==='udp'&&el('manualAgree').checked});
   if(r?.ok&&r.lease){
     seq=0;lease=r.lease;armAt=performance.now();
     if(!el('confirm').open||document.hidden||!document.hasFocus())disarm();
     else heartbeat();
   }
-  arming=false;el('confirm').close();
+  arming=false;beginIntent=null;el('confirm').close();
 };
 function limits(v){
   set('target',fmt(v));
@@ -618,7 +719,7 @@ el('channel').onchange=async e=>{
   if(lease||channelBusy||choice===channel)return;
   channelBusy=true;verifyChannelAfter=Infinity;e.target.disabled=true;
   if(el('confirm').open)el('confirm').close();
-  el('enable').disabled=el('range').disabled=el('stop').disabled=el('estop').disabled=true;
+  el('enable').disabled=el('range').disabled=el('stop').disabled=el('estop').disabled=el('padEstop').disabled=true;
   try{toast((await post('channel',{choice})).message);}catch(e){toast(e.message);}
   finally{verifyChannelAfter=performance.now();}
 };
@@ -662,10 +763,14 @@ async function clientTick(){
 }
 setInterval(clientTick,180);
 const poseName=value=>value===6?'急停或摔倒':poseNames[value]||'未知';
+function singlePose(m){
+  if(m?.posture_only)return m;
+  return !m?.armed&&!m?.pending&&!lease&&!arming&&!channelBusy&&m?.channel==='tcp'?m.quick:null;
+}
 function askPose(action){
-  const m=latest?.motion;
+  const m=singlePose(latest?.motion);
   if(!m?.posture_only||!m.allowed.includes(action)||poseSending||performance.now()-lastOK>450)return;
-  requestedPose={action,pose:m.pose,tx:m.tx_count,session:latest.session};
+  requestedPose={action,pose:m.pose,tx:m.tx_count,session:latest.session,epoch:m.epoch};
   const label=action==='stand'?'起立':'趴下';
   set('poseAsk','当前为'+poseName(m.pose)+'。确认让这台 X30 '+label+'？'+
     (m.tcp_posture?' 将发送一次 TCP '+(action==='stand'?'16':'15')+'，机身可能自动切换到导航模式。'+
@@ -678,7 +783,8 @@ el('riseOnce').onclick=()=>askPose('stand');
 el('lieOnce').onclick=()=>askPose('lie');
 el('poseCancel').onclick=()=>el('poseConfirm').close();
 function matchesPose(m,q){
-  return m?.posture_only&&q&&latest.session===q.session&&m.pose===q.pose&&m.tx_count===q.tx&&m.allowed.includes(q.action);
+  const p=singlePose(m);
+  return p?.posture_only&&q&&latest.session===q.session&&p.pose===q.pose&&p.epoch===q.epoch&&p.tx_count===q.tx&&p.allowed.includes(q.action);
 }
 el('poseSend').onclick=async()=>{
   const q=requestedPose;
@@ -688,7 +794,8 @@ el('poseSend').onclick=async()=>{
   el('poseSend').disabled=true;
   el('poseConfirm').close();
   try{
-    const r=await post(q.action,{confirmed:true,expected_pose:q.pose,expected_tx:q.tx,expected_session:q.session,client});
+    const r=await post(q.action,{confirmed:true,expected_pose:q.pose,expected_tx:q.tx,expected_session:q.session,client,
+      ...(q.epoch!=null?{quick:true,epoch:q.epoch}:{})});
     toast(r.message);
   }catch(e){toast(e.message==='服务已重启，请刷新页面'?e.message:'未收到看板应答，请先核实机身状态，勿重复点击');}
   finally{poseSending=false;}
@@ -697,6 +804,10 @@ function postureDisplay(m){
   const panel=el('posturePanel');
   panel.hidden=!m.posture_only;
   document.querySelector('#control .drive').hidden=!!m.posture_only;
+  el('poseEmergency').hidden=!m.quick;
+  el('poseEmergency').disabled=el('estop').disabled;
+  el('quickHistory').hidden=!m.quick?.transition;
+  if(m.quick?.transition)showPostureTrace(m.quick,'quick');
   if(el('poseConfirm').open&&!matchesPose(m,requestedPose))el('poseConfirm').close();
   if(!m.posture_only)return;
   set('poseTitle',m.tcp_posture?'电脑起卧　·　TCP 106':'手动直连　·　UDP 103');
@@ -722,16 +833,41 @@ function postureDisplay(m){
     set('hostEvent',hist.received+' 机端收到起卧指令，来源可能是手柄。'+(hist.wifi_error_near_request?
       '当时控制器报 wifi connect: 0。':'')+(hist.client_cleanup?' '+hist.client_cleanup+' 清理了未激活的电脑地址。':''));
   }
+  showPostureTrace(m,'pose');
+}
+function showPostureTrace(m,prefix){
   const t=m.transition;
-  set('poseResult',t?({stand:'起立',lie:'趴下',estop:'软急停'})[t.action]+' · '+({
+  set(prefix+'Result',t?({stand:'起立',lie:'趴下',estop:'软急停'})[t.action]+' · '+({
     waiting:'等待机身反馈',timeout:'未确认稳定姿态',observed:'两路姿态已达目标',
     confirmed:m.tcp_posture?'主机应答和姿态一致':'已读到目标状态',interrupted:'本次跟踪中断'
   })[t.result]:'尚未发送');
-  set('poseTrace',t?t.states.map(x=>poseName(x.value)).join(' → '):'');
-  set('poseDetail',t?pcTime(t.pc_ms)+' · 第 '+t.number+' 次'+(t.elapsed_ms?' · '+fmt(t.elapsed_ms/1000,2)+' 秒':'')+
+  set(prefix+'Trace',t?t.states.map(x=>poseName(x.value)).join(' → '):'');
+  set(prefix+'Detail',t?pcTime(t.pc_ms)+' · 第 '+t.number+' 次'+(t.elapsed_ms?' · '+fmt(t.elapsed_ms/1000,2)+' 秒':'')+
       (t.reply?' · '+(t.sent?'已发出':'发送未确认')+' #'+t.frame+' · '+t.reply:'')+
       (t.stepping_seen?' · 曾上报踏步，可能挪脚':'')+
       (t.warning?' · '+t.warning:'')+(t.result==='timeout'?' · 请核对机身，不自动重发。':''):'');
+}
+function walkHint(m,pose,owner,other){
+  if(other)return '另一窗口正在操作';
+  if(m.pending==='estop')return '软急停已请求，请现场确认';
+  if(m.pending==='stop')return '正在停步，等待机身站稳';
+  if(m.pending==='stand')return pose===3?'已进入力控，正在确认站稳':pose===2?'已起立，等待进入力控':'正在起立，请等候站稳';
+  if(m.pending==='lie')return '正在趴下，可能短暂踏步';
+  if(m.pending==='step')return pose===4?'已踏步，正在确认机身没有持续偏移':'已请求开始运动，等待踏步反馈';
+  if(m.pending==='zero'||braking)return braking?.next?'等待速度清零，继续按住新方向':'正在清零，机身仍会踏步';
+  if(!latest?.direct)return '等待'+(latest?.adapter?' '+latest.adapter+' ':'专用网卡')+'连接机器狗热点';
+  if(!('continuous_step' in m)&&!owner&&m.keyboard)return '请停稳后重启看板，加载持续踏步更新';
+  if(m.reason)return m.reason;
+  if(pose===0)return m.quick?.reason||'点「起立」，站稳后自动进入力控';
+  if(pose===1||pose===2)return '等待机身进入力控站立';
+  if(pose===3&&m.last?.includes('已锁定')&&m.allowed.includes('begin'))return m.last.split('，已锁定')[0]+' · 可重新开始运动';
+  if(pose===3)return m.allowed.includes('begin')?'可保持站立，点「开始运动」进入踏步':m.quick?.reason||'正在确认站稳';
+  if(pose===4&&owner&&m.allowed.includes('move')){
+    if(m.continuous_step)return m.direction?'松键回到原地踏步，空格停止运动':'持续踏步中 · 可以移动，空格停止运动';
+    if(!m.direction&&m.expires_ms!=null&&m.expires_ms<=30000)return '空闲 '+Math.ceil(m.expires_ms/1000)+' 秒后将请求停步';
+    return '可以移动 · 松开清零，空格停步';
+  }
+  return m.last||'等待机身反馈';
 }
 function controls(m){
   const selected=m.channel||'udp';
@@ -742,37 +878,63 @@ function controls(m){
   const direct=channel==='udp';
   if(!channelBusy)el('channel').value=channel;
   el('channel').disabled=!!(m.read_only||!latest?.direct||m.armed||m.pending||channelBusy);
-  el('force').hidden=!direct;el('control').classList.toggle('manual',direct);
-  set('caution',direct?'直连无导航避障保证。松开后仍可踏步，停车按空格。失联立即现场接管。':'保留手柄与机身急停。松开方向键仍可能踏步，停车请按「停止运动」。');
+  const pose=m.pose??latest?.overview?.pose;
+  const walking=!!m.keyboard;
+  el('control').classList.toggle('walk',walking);
+  el('walkStages').hidden=!walking;
+  el('channel').hidden=walking&&!!m.direction;
+  el('pilotSource').hidden=walking&&!m.direction;
+  el('walkStages').dataset.stage=m.pending==='lie'?'':pose===3?'force':pose===4?'moving':[1,2].includes(pose)?'rise':'';
+  el('force').hidden=el('stepButton').hidden=walking;
+  set('pilotPose',pose==null?'等待机身':poseName(pose));
+  set('pilotSource',walking&&!m.direction?'TCP 106':m.read_only?'只读监测':m.direction?({forward:'前进',back:'后退',left:'左移',right:'右移',turn_left:'左转',turn_right:'右转'})[m.direction]+' · 请求中':direct?'手动直连':'电脑手柄');
+  el('force').classList.toggle('engaged',pose===3);
+  el('force').title=direct?'从初始站立切入力控站立':'TCP 起立后根据机身反馈点亮，不能单独切换';
+  el('control').classList.toggle('manual',direct);
+  set('caution',(walking&&'continuous_step' in m?'松键继续踏步，空格停止运动。':'松键仍可能踏步，空格停步。')+'软急停可能使机身趴落。断网请用机身急停。');
+  const od=latest?.ros?.odom;
+  const body=od?.online&&od.data?.child_frame==='base_link'?od.data:null;
+  const net=walking&&pose===4&&!m.direction&&od?.online?od.step_velocity:null;
+  set('bodySpeed',net?'净侧移 '+fmt(net[1])+' m/s · 净转向 '+fmt(net[2])+' rad/s':
+    body?'实测侧移 '+fmt(body.linear?.[1])+' m/s · 转向 '+fmt(body.angular?.[2])+' rad/s':'等待机身速度');
   if(lease&&!m.armed&&performance.now()-armAt>350)lock();
   const allow=a=>m.allowed.includes(a);
   // A status poll may observe a lease before the initiating POST returns.
   const owner=!!lease&&m.armed, other=m.armed&&!lease&&!arming;
-  set('lockState',arming?'正在确认':owner?'已启用 '+Math.ceil(m.expires_ms/1000)+' s':other?'其他窗口控制':allow('arm')?'未启用':'已锁定');
+  const label=walking?(arming?'正在启动':other?'其他窗口控制':owner?'键盘已连接':m.pending?'等待反馈':
+    allow('begin')?'可以开始':pose===3?'等待站稳':allow('arm')?'待命':'等待机身'):(arming?'正在确认':owner?'已启用 '+Math.ceil(m.expires_ms/1000)+' s':other?'其他窗口控制':allow('arm')?'未启用':'已锁定');
+  set('lockState',label);
   el('lockState').classList.toggle('yes',allow('arm'));
   el('lockState').classList.toggle('danger',m.armed);
   // This button only opens a live status dialog when there is no lease.
   // Confirmation still requires current permission from the selected controller.
-  const inspect=!m.read_only&&!owner&&!other&&!allow('arm')&&!!latest?.direct;
-  const entry=m.read_only?'只读监测':owner?'解除使能':inspect?'查看启用条件':'启用实机控制';
-  el('enable').disabled=!!(m.read_only||channelBusy||(owner?!allow('disarm'):(other||!latest?.direct||m.pending||arming)));
+  const inspect=!walking&&!m.read_only&&!owner&&!other&&!allow('arm')&&!!latest?.direct;
+  const entry=walking?(owner?'停止运动':m.pending==='stop'?'正在停步':'开始运动'):
+    m.read_only?'只读监测':owner?'解除使能':inspect?'查看启用条件':'启用实机控制';
+  el('enable').disabled=walking?(owner?!allow('stop'):(!allow('begin')||other||!latest?.direct||arming||channelBusy||poseSending)):
+    !!(m.read_only||channelBusy||(owner?!allow('disarm'):(other||!latest?.direct||m.pending||arming)));
+  el('enable').classList.toggle('armed',owner);
+  el('enable').classList.toggle('inspect',inspect);
   if(el('enable').textContent!==entry){
-    el('enable').classList.toggle('armed',owner);
-    el('enable').classList.toggle('inspect',inspect);
-    el('enable').innerHTML=icon(owner?'LockKeyholeOpen':'LockKeyhole')+'<span>'+entry+'</span>';
+    el('enable').innerHTML=icon(walking?(owner?'CircleStop':'Footprints'):(owner?'LockKeyholeOpen':'LockKeyhole'))+'<span>'+entry+'</span>';
   }
-  const next=allow('stand')?'可点「站立」':allow('force')?'初始站立 · 可点「力控」':
-    allow('step')?'力控站立 · 可点「踏步」':allow('move')?'踏步中 · 按住方向移动，空格停步':'';
-  set('reason',other?'此页面只读，另一窗口已启用控制':m.reason||
-      (direct&&owner&&next?next:allow('arm')&&direct?'直连 .103:43893 · 等待现场确认':m.last));
+  const next=allow('stand')?'可点「起立」':allow('force')?'初始站立 · 可点「力控」':
+    allow('step')?'力控站立 · 可点「开始运动」或「趴下」':allow('move')?'踏步中 · 按住方向移动，空格停步':
+    pose===2?'初始站立 · 等待力控，暂不能踏步':'';
+  const quick=singlePose(m);
+  const once=a=>['stand','lie'].includes(a)&&quick?.allowed.includes(a)&&!poseSending;
+  const hint=once('stand')?'可单次起立 · 行走需启用控制':once('lie')?'可单次趴下 · 行走需启用控制':'';
+  set('reason',walking?walkHint(m,pose,owner,other):m.quick&&!owner&&!m.pending?'旧版服务运行中，停稳后重启看板以使用新版按键':other?'此页面只读，另一窗口已启用控制':m.pending==='estop'?'软急停请求中 · 请现场确认':m.reason||hint||
+      (owner&&next?next:allow('arm')&&direct?'直连 .103:43893 · 等待现场确认':m.last));
   el('reason').style.color=m.reason?'var(--amber)':'';
-  for(const b of poses)b.disabled=!owner||!allow(b.dataset.action);
+  for(const b of poses)b.disabled=owner?!allow(b.dataset.action):!m.quick||!once(b.dataset.action);
   for(const b of pads)b.disabled=!owner||!allow('move');
   if(held&&(!owner||!allow('move')))release(held.key);
+  continueTurn(m,owner);
   el('range').disabled=channelBusy||other||!allow('speed');
   if(!editing&&lastSpeed!==m.speed){el('range').value=Math.round(m.speed*100);limits(m.speed);lastSpeed=m.speed;}
   el('stop').disabled=channelBusy||!allow('stop')||(direct&&!owner);
-  el('estop').disabled=channelBusy||!allow('estop');
+  el('padEstop').disabled=el('estop').disabled=channelBusy||!allow('estop');
   postureDisplay(m);
   if(el('confirm').open){
     if(!latest?.direct||other)el('confirm').close();
@@ -792,7 +954,8 @@ function metrics(s){
   el('fill').style.background=level<=20?'var(--red)':'var(--green)';
   set('temp',fmt(d.max_temp,1));
   set('uptime',duration(d.runtime));set('latency',fmt(st?.rtt_ms,0));
-  set('mode',({'0':'手动模式','1':'非手动模式'})[d.mode]||'—');
+  set('mode',s.motion.keyboard?({'0':'速度源 · 手动','1':'速度源 · 非手动'})[d.mode]||'—':
+    ({'0':'手动模式','1':'非手动模式'})[d.mode]||'—');
 }
 function render(s){
   const st=s.nav.state;
@@ -803,7 +966,7 @@ function render(s){
   set('linkText',live?'传感器在线':s.direct?(st?'部分在线':'等待应答'):'等待连接');
   const msg=!s.direct?s.network:s.problem?'导航通信中断 · '+s.problem:bad?
     '导航主机 .106 本体反馈无效'+(s.overview.location===1?'，定位丢失':'')+'。TCP 导航不可用，手动直连单独判断。':s.overview?.location===1?
-      (s.motion.tcp_posture?'地图未定位 · 本页仅控制原地起卧，不执行导航任务。':'导航主机定位丢失，导航控制已锁定。'):'';
+      (s.motion.tcp_posture?'地图未定位 · 本页仅控制原地起卧，不执行导航任务。':'地图未定位 · 不可自主导航，电脑手动操控单独判断。'):'';
   const banners=[msg];
   if(s.gas?.online&&s.gas.channels.some(x=>x.alarm!==0||x.value==null)){
     banners.push('气体检测仪有报警或异常，请查看仪器及传感器数据页。');
@@ -821,9 +984,10 @@ function render(s){
   const text=banners.filter(Boolean).join('　');
   el('banner').hidden=!text;set('banner',text);
   set('device',s.direct?s.adapter+'　 /　'+s.network+'　 /　'+s.pc_ip:s.adapter+'　 /　等待直连');
-  const tx=s.motion.tcp_posture?'电脑请求 '+s.motion.tx_count+' 次　·　':s.motion.channel==='udp'&&s.motion.tx_count!=null?'运动指令已发 '+s.motion.tx_count+' 包　·　':
+  const tx=s.motion.tcp_posture?'电脑请求 '+s.motion.tx_count+' 次　·　':!s.motion.read_only&&s.motion.tx_count!=null?'运动指令已发 '+s.motion.tx_count+' 包　·　':
     st?'机端时间 '+String(st.robot_time).split(' ').pop()+'　 ·　':'';
-  const last=s.motion.posture_only&&s.motion.last==='直连手动 · 未使能'?'仅起卧 · 尚未发送':s.motion.last;
+  const last=s.motion.keyboard&&s.motion.last==='只读监测，未使能'?'尚未发送动作':
+    s.motion.posture_only&&s.motion.last==='直连手动 · 未使能'?'仅起卧 · 尚未发送':s.motion.last;
   set('last',tx+last);
   controls(s.motion);renderMedia(s);metrics(s);
   if(current==='overview'){jointDisplay(s);chart(s);}
@@ -855,7 +1019,7 @@ async function statusLoop(){
       const s=JSON.parse((await r.text()).replace(/("stamp_ns"\s*:\s*)(\d{16,})/g,'$1"$2"'));
       if(performance.now()-t>850)throw Error('状态请求超时');
       if(channelBusy&&t>=verifyChannelAfter)channelBusy=false;
-      if(s.session!==latest?.session){historyIMU=[];recentSpeed=[];gasHistory=[];lastRound='';resetMedia();clearPayloads('等待检查');nextCheck=0;}
+      if(s.session!==latest?.session){historyIMU=[];recentSpeed=[];gasHistory=[];lastRound='';delete el('overviewGasValues').dataset.frame;resetMedia();clearPayloads('等待检查');nextCheck=0;}
       keepGas(s.gas);
       if(s.overview?.forward!=null)recentSpeed.push({t:s.pc_ms,v:Math.abs(s.overview.forward)});
       recentSpeed=recentSpeed.filter(p=>p.t<=s.pc_ms&&s.pc_ms-p.t<60000);

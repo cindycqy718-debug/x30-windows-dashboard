@@ -10,6 +10,16 @@ import dashboard
 
 
 class LocalConsoleTests(unittest.TestCase):
+    def test_gamepad_opens_on_tcp_without_arming(self):
+        h=dashboard.Console(gamepad=True)
+        status=h.snapshot()["motion"]
+        self.assertEqual(status["channel"],"tcp")
+        self.assertEqual(status["tx_count"],0)
+        self.assertFalse(status["armed"])
+        self.assertFalse(h.command(dict(action="estop",channel="tcp"))["ok"])
+        self.assertFalse(h.command(dict(action="estop",channel="udp",confirmed=True))["ok"])
+        self.assertEqual(h.snapshot()["motion"]["tx_count"],0)
+
     @classmethod
     def setUpClass(cls):
         cls.httpd = dashboard.Server((dashboard.HOST, 0), dashboard.Handler)

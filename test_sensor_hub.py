@@ -32,6 +32,37 @@ def cloud_packet():
 
 
 class SensorDataTests(unittest.TestCase):
+    def test_signed_stepping_velocity_preserves_drift_and_clears_on_dropouts(self):
+        for bias in (0, .055, -.055):
+            window = s.StepVelocity()
+            for i in range(420):
+                t = 1+i/200
+                sway = math.sin(2*math.pi*1.85*t)
+                v = dict(child_frame="base_link", stamp_ns=round(t*1e9),
+                         linear=[.035*sway,bias-.02*sway,0],angular=[0,0,bias+.151*sway])
+                window.add(v, t)
+                if i < 185:
+                    self.assertIsNone(window.value())
+                if i >= 195:
+                    vx,vy,wz = window.value()
+                    self.assertAlmostEqual(vx,0,delta=.005)
+                    self.assertAlmostEqual(vy,bias,delta=.005)
+                    self.assertAlmostEqual(wz,bias,delta=.012)
+            window.add(v,t+.2)
+            self.assertIsNone(window.value())
+
+    def test_step_history_is_never_shared_across_postures(self):
+        h = s.SensorHub()
+        now = time.monotonic()
+        h._sample("state",dict(value=4),now)
+        for i in range(220):
+            h._sample("odom",dict(child_frame="base_link",stamp_ns=(i+1)*5000000,
+                        linear=[0,0,0],angular=[0,0,.05]),now-1.095+i/200)
+        self.assertAlmostEqual(h.snapshot()["odom"]["step_velocity"][2],.05)
+        h._sample("state",dict(value=3),now)
+        h._sample("state",dict(value=4),now)
+        self.assertIsNone(h.snapshot()["odom"]["step_velocity"])
+
     def test_receiver_versions_and_untrusted_sources(self):
         for key, (topic, kind, _, prefer) in s.TOPICS.items():
             if prefer != "/receiver":

@@ -140,11 +140,18 @@ class MotionTests(unittest.TestCase):
             self.hub.update(kind, item)
 
     def arm(self, pose=0):
-        self.fresh(pose)
+        # A stepping controller must have started that step itself.
+        self.fresh(3 if pose == 4 else pose)
         response = self.hub.command(dict(action="arm", confirmed=True))
         self.assertTrue(response["ok"], self.hub.snapshot())
         self.lease, self.seq = response["lease"], 0
         self.assertNotIn("lease", self.hub.snapshot())
+        if pose == 4:
+            self.assertTrue(self.send("step"))
+            self.finish(4)
+            self.assertEqual(self.wire.frames.pop(), (18, "-1"))
+            self.wire.interfaces.clear()
+            self.wire.connecting.clear()
 
     def send(self, action, **args):
         self.seq += 1
@@ -161,6 +168,219 @@ class MotionTests(unittest.TestCase):
                 return not self.hub._workers or (
                     self.hub._direction and self.hub._conn and not self.hub._acks)
         wait_until(idle)
+
+    def test_begin_requires_force_and_only_steps_once(self):
+        request = dict(action="begin", confirmed=True)
+        for pose in (0, 1, 2, 4):
+            self.fresh(pose)
+            self.assertNotIn("begin", self.hub.snapshot()["allowed"])
+            self.assertFalse(self.hub.command(request)["ok"])
+        self.fresh(3)
+        self.assertFalse(self.hub.command(dict(action="begin"))["ok"])
+        self.assertEqual(self.wire.frames, [])
+        self.assertIn("begin", self.hub.snapshot()["allowed"])
+        self.lease = self.hub.command(request)["lease"]
+        self.assertFalse(self.hub.command(request)["ok"])
+        self.assertFalse(self.send("move", direction="forward"))
+        self.finish(4)
+        self.assertEqual(self.wire.frames, [(18, "-1")])
+        self.assertIn("move", self.hub.snapshot()["allowed"])
+        self.assertTrue(self.send("stop"))
+        self.finish(3)
+        self.assertEqual([c for c, _ in self.wire.frames], [18, 14])
+        self.assertFalse(self.hub.snapshot()["armed"])
+
+    def begin(self):
+        self.fresh(3)
+        self.lease = self.hub.command(dict(action="begin", confirmed=True))["lease"]
+        self.finish(4)
+
+    def test_no_idle_limit_or_retransmission_before_and_after_a_move(self):
+        tick = time.monotonic()
+        fake = patch.object(motion, "time", types.SimpleNamespace(monotonic=lambda: tick))
+        fake.start()
+        self.addCleanup(fake.stop)
+        # Real thread/socket scheduling for the fake wire, virtual idle time.
+        self.fresh(3)
+        self.lease = self.hub.command(dict(action="begin", confirmed=True))["lease"]
+        self.wait_final()
+        tick += .02
+        self.fresh(4)
+        for phase in range(2):
+            with self.hub._lock:
+                for _ in range(1800):
+                    tick += .10
+                    self.hub.route(True,25)
+                    self.fresh(4)
+                    self.assertTrue(self.send("heartbeat"))
+                m = self.hub.snapshot()
+                self.assertTrue(m["continuous_step"])
+                self.assertIsNone(m["expires_ms"])
+                self.assertIn("move",m["allowed"])
+            if phase == 0:
+                self.assertEqual(self.wire.frames,[(18,"-1")])
+                self.assertTrue(self.send("move",direction="forward"))
+                self.wait_final()
+                self.assertTrue(self.send("zero"))
+                self.wait_final()
+                tick += .02
+                self.fresh(4)
+        self.assertEqual([c for c,_ in self.wire.frames],[18,1,6])
+        self.assertTrue(self.send("stop"))
+        self.wait_final()
+        tick += .02
+        self.fresh(3)
+        self.assertEqual([c for c,_ in self.wire.frames],[18,1,6,14])
+        self.assertFalse(self.hub.snapshot()["continuous_step"])
+
+    def test_continuous_step_still_stops_on_lost_page(self):
+        self.begin()
+        with self.hub._lock:
+            self.hub._beat -= 1
+            self.assertFalse(self.hub.snapshot()["armed"])
+        self.finish(3)
+        self.assertEqual([c for c,_ in self.wire.frames],[18,14])
+        self.assertFalse(self.send("heartbeat"))
+
+    def test_only_one_mild_navigation_spike_can_be_rechecked_while_stepping(self):
+        from test_manual import readings
+        self.begin()
+        r=readings()
+        r["state"]["data"]["value"]=4
+        r["odom"]["step_velocity"]=(.006,.004,.001)
+        self.hub._feedback=lambda:r
+        self.data["state"]["Speed"]=".051"
+        self.fresh(4)
+        for _ in range(3):
+            self.assertTrue(self.hub.snapshot()["armed"])
+            self.assertNotIn("move",self.hub.snapshot()["allowed"])
+        self.assertFalse(self.send("move",direction="forward"))
+        self.data["state"]["Speed"]="0"
+        self.fresh(4)
+        self.assertIn("move",self.hub.snapshot()["allowed"])
+        self.assertEqual(self.wire.frames,[(18,"-1")])
+        self.data["state"]["Speed"]=".05"
+        self.fresh(4)
+        time.sleep(.002)
+        self.fresh(4)
+        self.assertFalse(self.hub.snapshot()["armed"])
+        self.wait_final()
+        self.assertEqual([c for c,_ in self.wire.frames],[18,14])
+
+    def test_nav_spike_with_no_independent_estimate_stops_immediately(self):
+        from test_manual import readings
+        self.begin()
+        r=readings()
+        r["state"]["data"]["value"]=4
+        self.hub._feedback=lambda:r
+        self.data["state"]["Speed"]=".046"
+        self.fresh(4)
+        self.assertFalse(self.hub.snapshot()["armed"])
+        self.wait_final()
+        self.assertEqual([c for c,_ in self.wire.frames],[18,14])
+
+    def test_step_recheck_does_not_wait_indefinitely_for_a_new_velocity(self):
+        from test_manual import readings
+        self.begin()
+        r=readings()
+        r["state"]["data"]["value"]=4
+        r["odom"]["step_velocity"]=(0,0,0)
+        self.hub._feedback=lambda:r
+        self.data["state"]["Speed"]=".051"
+        with self.hub._lock:
+            self.fresh(4)
+            self.assertTrue(self.hub.snapshot()["armed"])
+            self.hub._check(self.hub._samples["state"][0]+.305)
+            self.assertFalse(self.hub.snapshot()["armed"])
+        self.wait_final()
+        self.assertEqual([c for c,_ in self.wire.frames],[18,14])
+
+    def test_step_recheck_never_masks_large_navigation_speed(self):
+        from test_manual import readings
+        self.begin()
+        r=readings()
+        r["state"]["data"]["value"]=4
+        r["odom"]["step_velocity"]=(0,0,0)
+        self.hub._feedback=lambda:r
+        self.data["state"]["Speed"]=".10"
+        self.fresh(4)
+        self.assertFalse(self.hub.snapshot()["armed"])
+        self.wait_final()
+        self.assertEqual([c for c,_ in self.wire.frames],[18,14])
+
+    def test_keyboard_renews_only_on_input_and_reports_release_sequence(self):
+        self.arm(4)
+        with self.hub._lock:
+            self.hub._expires = time.monotonic() + 1
+        self.assertTrue(self.send("heartbeat"))
+        self.assertLessEqual(self.hub.snapshot()["expires_ms"], 1000)
+        self.assertTrue(self.send("move", direction="turn_left"))
+        self.wait_final()
+        self.assertGreater(self.hub.snapshot()["expires_ms"], 119000)
+        with self.hub._lock:
+            self.hub._expires = time.monotonic() + 1
+        self.assertTrue(self.send("move", direction="turn_left"))
+        self.assertLessEqual(self.hub.snapshot()["expires_ms"], 1000)
+        self.assertTrue(self.send("move", direction="turn_left", keyInput=True))
+        self.assertGreater(self.hub.snapshot()["expires_ms"], 119000)
+        self.assertEqual(self.hub.snapshot()["release_seq"], 0)
+        self.assertTrue(self.send("zero"))
+        self.finish(4)
+        self.assertEqual(self.hub.snapshot()["release_seq"], self.seq)
+        with self.hub._lock:
+            self.hub._expires = time.monotonic() - 1
+        self.assertFalse(self.hub.snapshot()["armed"])
+        self.finish(3)
+        self.assertEqual([c for c, _ in self.wire.frames], [3, 6, 14])
+
+    @patch("dashboard.direct",return_value=True)
+    def test_unified_begin_turn_clear_and_stop_with_both_feedback_sources(self, _):
+        from dashboard import Console
+        from test_manual import readings
+        console = Console(gamepad=True)
+        console.motion = self.hub  # Wire only, no network
+        console.usb = dict(idx=25)
+        console.quick_pose.route(25)
+        body = readings()
+        console.sensors.snapshot = self.hub._feedback = lambda: body
+        self.data["battery"]["Voltage"] = "80"
+        self.data["state"]["Location"] = "1"
+
+        def report(pose):
+            with self.hub._lock:
+                body["state"]["data"]["value"] = pose
+                self.fresh(pose)
+                console.nav = {k: (time.monotonic(), 1, dict(items=v)) for k,v in self.data.items()}
+
+        def settle(pose):
+            self.wait_final()
+            report(pose)
+            self.assertNotIn("move", console.control_status()["allowed"])
+            with self.hub._lock:
+                self.hub._stable_from -= .3
+            report(pose)
+
+        report(3)
+        self.assertNotIn("begin",console.control_status()["allowed"])
+        console.quick_pose.stable -= 1
+        req = dict(channel="tcp",action="begin",epoch=0,session=0,confirmed=True)
+        self.lease = console.command(req)["lease"]
+        self.data["state"]["ControlMode"] = "1"
+        body["mode"]["data"]["value"] = 1
+        settle(4)
+        self.assertIn("move",console.control_status()["allowed"])
+        for seq, (action, direction) in enumerate([("move","forward"),("zero",None),
+                                                  ("move","turn_right"),("zero",None)],1):
+            self.assertTrue(console.command(dict(channel="tcp",action=action,seq=seq,
+                                                 lease=self.lease,direction=direction))["ok"])
+            self.wait_final()
+            if action=="zero":
+                settle(4)
+                self.assertEqual(console.control_status()["release_seq"],seq)
+        self.assertTrue(console.command(dict(channel="tcp",action="stop",confirmed=True))["ok"])
+        settle(3)
+        self.assertFalse(console.control_status()["armed"])
+        self.assertEqual([c for c, _ in self.wire.frames], [18, 1, 6, 4, 6, 14])
 
     def test_no_implicit_packets(self):
         self.assertFalse(self.hub.command(dict(action="arm", confirmed=1))["ok"])
@@ -185,6 +405,8 @@ class MotionTests(unittest.TestCase):
         self.assertEqual(self.hub.snapshot()["pending"], "stand")
         self.finish(2)
         self.assertFalse(self.send("stand"))
+        self.assertFalse(self.send("step"))
+        self.fresh(3)
         self.assertTrue(self.send("step"))
         self.finish(4)
         self.assertFalse(self.send("lie"))
@@ -199,7 +421,7 @@ class MotionTests(unittest.TestCase):
         self.arm(3)
         self.assertTrue(self.send("lie"))
         self.finish(0)
-        self.assertEqual(self.wire.frames, [(16, "-1"), (18, "-1"), (1, "0.10"),
+        self.assertEqual(self.wire.frames, [(16, "-1"), (18, "-1"), (1, "0.05"),
                                             (6, "-1"), (14, "-1"), (15, "-1")])
         for endpoint in self.wire.interfaces:
             self.assertEqual(endpoint, (25, (PC_IP, 0), ("192.168.1.106", 30000)))
@@ -224,7 +446,7 @@ class MotionTests(unittest.TestCase):
             ("state", "ChargeState", 1), ("state", "OnDockState", 1), ("state", "MotorState", 1),
             ("state", "MotionState", 1), ("state", "MotionState", 6), ("state", "MotionState", 7),
             ("state", "MotionState", 16), ("state", "ControlMode", -1), ("state", "Speed", .12),
-            ("state", "Electricity", 20), ("state", "GaitState", 9), ("state", "Location", 1),
+            ("state", "Electricity", 20), ("state", "GaitState", 9), ("state", "Location", -1),
             ("state", "MapUpdateState", 1), ("task", "Status", 1), ("task", "Status", -1),
             ("task", "ErrorCode", 1), ("obstacle", "ObsState", 1), ("battery", "BatteryLevel", 20),
             ("battery", "ProtectedState", 1), ("battery", "BatteryTemperature", 50),
@@ -287,7 +509,7 @@ class MotionTests(unittest.TestCase):
         self.assertTrue(self.send("heartbeat"))
         wait_until(lambda: len(self.wire.frames) == 3)
         self.assertLess(time.monotonic() - t, .35)
-        self.assertEqual(self.wire.frames, [(12, "0.08"), (6, "-1"), (14, "-1")])
+        self.assertEqual(self.wire.frames, [(12, "0.05"), (6, "-1"), (14, "-1")])
         self.assertFalse(self.send("heartbeat"))
 
     def test_hold_renews_only_latest_direction(self):
@@ -298,7 +520,7 @@ class MotionTests(unittest.TestCase):
         self.assertTrue(self.send("zero"))
         self.finish(4)
         self.assertTrue(self.hub.snapshot()["armed"])
-        self.assertEqual(self.wire.frames, [(4, "0.10"), (4, "0.10"), (6, "-1")])
+        self.assertEqual(self.wire.frames, [(4, "0.05"), (4, "0.05"), (6, "-1")])
         self.assertEqual(len(self.wire.interfaces), 1)
 
     def test_loss_of_motion_ack_stops_without_replaying_axis(self):
@@ -307,7 +529,7 @@ class MotionTests(unittest.TestCase):
         self.assertTrue(self.send("move", direction="forward"))
         self.wait_final()
         self.assertFalse(self.hub.snapshot()["armed"])
-        self.assertEqual(self.wire.frames, [(1, "0.10"), (6, "-1"), (14, "-1")])
+        self.assertEqual(self.wire.frames, [(1, "0.05"), (6, "-1"), (14, "-1")])
         self.assertEqual(len(self.wire.interfaces), 2)
 
     def test_shutdown_releases_held_direction(self):
@@ -315,7 +537,7 @@ class MotionTests(unittest.TestCase):
         self.assertTrue(self.send("move", direction="forward"))
         self.wait_final()
         self.hub.stop()
-        self.assertEqual(self.wire.frames, [(1, "0.10"), (6, "-1"), (14, "-1")])
+        self.assertEqual(self.wire.frames, [(1, "0.05"), (6, "-1"), (14, "-1")])
         self.assertFalse(self.hub.snapshot()["allowed"])
 
     def test_stale_pose_and_disarm_cannot_bypass_stand_feedback(self):
@@ -327,7 +549,7 @@ class MotionTests(unittest.TestCase):
         self.hub.update("state", dict(self.data["state"], MotionState="2"), before)
         self.assertNotIn("arm", self.hub.snapshot()["allowed"])
         self.finish(2)
-        self.arm(2)
+        self.arm(3)
         self.assertTrue(self.send("step"))
         self.finish(4)
         self.assertEqual(self.wire.frames, [(16, "-1"), (18, "-1")])
@@ -343,7 +565,7 @@ class MotionTests(unittest.TestCase):
         self.assertNotEqual(self.lease, old)
         late = dict(action="move", direction="left", seq=999, lease=old)
         self.assertFalse(self.hub.command(late)["ok"])
-        self.assertEqual(self.wire.frames, [(11, "0.08"), (6, "-1"), (14, "-1")])
+        self.assertEqual(self.wire.frames, [(11, "0.05"), (6, "-1"), (14, "-1")])
 
     def test_release_before_connect_cancels_motion(self):
         self.arm(4)
@@ -361,12 +583,17 @@ class MotionTests(unittest.TestCase):
         self.assertTrue(self.send("move", direction="back"))
         wait_until(lambda: self.wire.frames)
         self.assertTrue(self.send("zero"))
-        self.assertEqual(self.wire.frames, [(2, "0.10"), (6, "-1")])
+        self.assertEqual(self.wire.frames, [(2, "0.05"), (6, "-1")])
         self.assertEqual(len(self.wire.interfaces), 1)
         self.wire.reply_gate.set()
         self.finish(4)
 
     def test_ack_validation(self):
+        self.assertGreater(motion.ACK_LIMIT["stand"], 9)
+        with patch.dict(motion.ACK_LIMIT, stand=.16):
+            self.check_bad_ack()
+
+    def check_bad_ack(self):
         for issue in ("seq", "type", "cmd", "code", "xml", "write", "eof", "timeout"):
             with self.subTest(issue=issue):
                 self.arm()
@@ -377,7 +604,7 @@ class MotionTests(unittest.TestCase):
                 self.assertFalse(self.send("stand"))
                 self.assertNotIn("arm", self.hub.snapshot()["allowed"])
                 with self.hub._lock:
-                    self.hub._requested -= 9
+                    self.hub._requested -= 15
                     self.hub._check(time.monotonic())
         self.assertEqual(self.wire.frames, [(16, "-1")] * 8)
 
@@ -387,7 +614,7 @@ class MotionTests(unittest.TestCase):
         self.wait_final()
         self.hub.update("obstacle", dict(ObsState="1"))
         self.wait_final()
-        self.assertEqual(self.wire.frames, [(1, "0.10"), (6, "-1"), (14, "-1")])
+        self.assertEqual(self.wire.frames, [(1, "0.05"), (6, "-1"), (14, "-1")])
         self.assertFalse(self.hub.snapshot()["armed"])
 
     def test_physical_takeover_does_not_reassert_control(self):
@@ -398,7 +625,7 @@ class MotionTests(unittest.TestCase):
         self.hub.update("state", dict(self.data["state"], ControlMode=0))
         self.assertFalse(self.hub.snapshot()["armed"])
         self.wait_final()
-        self.assertEqual(self.wire.frames, [(1, "0.10")])
+        self.assertEqual(self.wire.frames, [(1, "0.05")])
 
     def test_stop_and_estop_available_without_lease(self):
         self.hub.update("state", None)
@@ -408,6 +635,132 @@ class MotionTests(unittest.TestCase):
         self.wait_final()
         self.assertFalse(self.send("stop"))
         self.assertEqual(self.wire.frames, [(14, "-1"), (13, "-1")])
+
+    def test_estop_preempts_unacknowledged_step_and_invalidates_old_lease(self):
+        self.arm(3)
+        self.wire.reply_gate.clear()
+        self.assertTrue(self.send("step"))
+        wait_until(lambda:self.wire.frames)
+        with self.hub._lock:
+            self.hub._beat -= 1
+            self.assertTrue(self.send("estop"))
+        wait_until(lambda:len(self.wire.frames)==2)
+        self.assertFalse(self.send("move",direction="forward"))
+        self.assertFalse(self.send("stop"))
+        self.assertEqual(self.wire.frames, [(18,"-1"), (13,"-1")])
+        self.assertEqual(len(self.wire.interfaces),2)
+        self.wire.reply_gate.set()
+        self.finish(6)
+        self.assertIn("急停状态",self.hub.snapshot()["last"])
+        self.assertFalse(self.hub.snapshot()["armed"])
+
+    def test_unowned_step_cannot_be_inherited(self):
+        self.fresh(4)
+        self.assertNotIn("arm",self.hub.snapshot()["allowed"])
+        self.assertIn("stop",self.hub.snapshot()["allowed"])
+        self.assertFalse(self.send("move",direction="right"))
+        self.assertEqual(self.wire.frames,[])
+
+    def test_stand_and_lie_on_431_without_map(self):
+        from test_manual import readings
+        r=readings()
+        self.hub._feedback=lambda:r
+        self.data["state"]["Location"]="1"
+        self.arm()
+        self.assertTrue(self.send("stand"))
+        self.wait_final()
+        for p in (1,2,3):
+            with self.hub._lock:
+                r["state"]["data"]["value"]=p
+                self.fresh(p)
+            self.assertNotIn("step",self.hub.snapshot()["allowed"])
+        with self.hub._lock:
+            self.hub._stable_from-=3.4
+            self.assertIn("step",self.hub.snapshot()["allowed"])
+        self.assertTrue(self.send("lie"))
+        self.wait_final()
+        for p in (4,5,0):
+            r["state"]["data"]["value"]=p
+            self.assertTrue(self.send("heartbeat"))
+            self.fresh(p)
+            self.assertNotIn("move",self.hub.snapshot()["allowed"])
+        with self.hub._lock:
+            self.hub._stable_from-=.3
+            self.assertIn("stand",self.hub.snapshot()["allowed"])
+        self.assertEqual(self.wire.frames, [(16,"-1"),(15,"-1")])
+
+    def test_own_stepping_can_sway_but_continuous_yaw_is_not_stationary(self):
+        from test_manual import readings
+        r = readings()
+        r["state"]["data"]["value"] = 3
+        self.hub._feedback = lambda:r
+        self.fresh(3)
+        self.lease = self.hub.command(dict(action="begin",confirmed=True))["lease"]
+        self.wait_final()
+        with self.hub._lock:
+            r["state"]["data"]["value"] = 4
+            r["odom"]["data"].update(linear=(.045,0,0),angular=(0,0,.15))
+            r["odom"]["step_velocity"] = None
+            self.fresh(4)
+            self.assertNotIn("move",self.hub.snapshot()["allowed"])
+            r["odom"]["step_velocity"] = (0,0,-.003)
+            self.fresh(4)
+            self.hub._stable_from -= .3
+            self.assertIn("move",self.hub.snapshot()["allowed"])
+            r["odom"]["step_velocity"] = (0,0,.05)
+            self.assertFalse(self.hub.snapshot()["armed"])
+        self.wait_final()
+        self.assertEqual([code for code,_ in self.wire.frames],[18,14])
+
+    def test_zero_requires_new_steady_motion_and_does_not_hide_translation(self):
+        from test_manual import readings
+        self.arm(4)
+        r = readings()
+        r["state"]["data"]["value"] = 4
+        r["odom"]["step_velocity"] = (0,0,0)
+        self.hub._feedback = lambda:r
+        self.assertTrue(self.send("move",direction="right"))
+        self.wait_final()
+        self.assertTrue(self.send("zero"))
+        self.wait_final()
+        with self.hub._lock:
+            self.fresh(4)
+            self.assertFalse(self.hub._stable_from)
+            self.hub._sent -= .5
+            r["odom"]["step_velocity"] = (0,.05,0)
+            self.fresh(4)
+            self.assertNotIn("move",self.hub.snapshot()["allowed"])
+            r["odom"]["step_velocity"] = (0,0,0)
+            r["odom"]["data"]["angular"] = (0,0,-.15)
+            self.fresh(4)
+            self.hub._stable_from -= .3
+            self.assertIn("move",self.hub.snapshot()["allowed"])
+            r["odom"]["data"]["angular"] = (0,0,.38)
+            self.assertFalse(self.hub.snapshot()["armed"])
+
+    def test_no_false_zero_during_sideways_or_yaw_motion(self):
+        from test_manual import readings
+        self.arm(4)
+        r=readings()
+        r["state"]["data"]["value"]=4
+        self.hub._feedback=lambda:r
+        self.assertTrue(self.send("move",direction="right"))
+        self.wait_final()
+        self.assertTrue(self.send("zero"))
+        self.wait_final()
+        for linear,yaw in ((.07,0),(0,.20),(0,.05)):
+            r["odom"]["data"].update(linear=(0,linear,0),angular=(0,0,yaw))
+            self.fresh(4)
+            self.assertEqual(self.hub.snapshot()["pending"],"zero")
+            self.assertTrue(self.send("heartbeat"))
+        r["odom"]["data"].update(linear=(0,0,0),angular=(0,0,0))
+        self.fresh(4)
+        with self.hub._lock:
+            self.hub._stable_from-=.3
+            self.assertIn("move",self.hub.snapshot()["allowed"])
+        r["handle"]["data"]["linear"]=(.1,0,0)
+        self.assertFalse(self.hub.snapshot()["armed"])
+        self.assertEqual(self.wire.frames,[(12,"0.05"),(6,"-1")])
 
 
 if __name__ == "__main__":

@@ -37,6 +37,66 @@ class PostureTests(unittest.TestCase):
             override.start()
             self.addCleanup(override.stop)
 
+    def unified(self):
+        self.hub.tcp_pose=None
+        self.hub.posture_only=False
+        self.hub.quick_pose=self.p
+        self.hub.gamepad=True
+        self.hub.usb=dict(idx=8)
+        self.hub.motion.route(True,8)
+        return dict(self.req,quick=True,epoch=0)
+
+    def test_unified_quick_pose_is_exclusive_and_preserves_trace(self):
+        q=self.unified()
+        self.assertIn("stand",self.hub.control_status()["quick"]["allowed"])
+        self.assertFalse(self.hub.command(dict(q,epoch=7))["ok"])
+        for flag in (dict(armed=True,pending=""),dict(armed=False,pending="step")):
+            with patch.object(self.hub.motion,"snapshot",return_value=flag):
+                self.assertFalse(self.hub.command(q)["ok"])
+        self.net.sendall.assert_not_called()
+        self.assertTrue(self.hub.command(q)["ok"])
+        m=self.hub.control_status()
+        self.assertEqual(m["pending"],"stand")
+        self.assertEqual(m["tx_count"],1)
+        self.assertEqual(m["quick"]["transition"]["code"],16)
+        self.assertNotIn("arm",m["allowed"])
+        with patch.object(self.hub.motion,"command") as cmd:
+            for action in ("arm","move","channel","stand","lie","step"):
+                self.assertFalse(self.hub.command(dict(channel="tcp",action=action,confirmed=True))["ok"])
+            cmd.assert_not_called()
+        self.net.sendall.assert_called_once()
+
+    def test_keyboard_begin_requires_two_stable_hosts_and_current_page(self):
+        self.unified()
+        req = dict(channel="tcp", action="begin", confirmed=True, session=0, epoch=0)
+        state = dict(armed=False, pose=3, allowed=["arm", "begin"], tx_count=0, pending="")
+        with patch.object(self.hub.motion,"snapshot",return_value=state), \
+                patch.object(self.hub.motion,"command",return_value=dict(ok=True)) as cmd:
+            self.assertTrue(self.hub.control_status()["keyboard"])
+            self.assertFalse(self.hub.command(req)["ok"])
+            self.ros["state"]["data"]["value"]=self.nav["MotionState"]=3
+            self.assertNotIn("begin", self.hub.control_status()["allowed"])
+            self.p.stable-=1
+            self.assertIn("begin", self.hub.control_status()["allowed"])
+            for change in (dict(session=1),dict(epoch=1),dict(confirmed=False)):
+                self.assertFalse(self.hub.command({**req,**change})["ok"])
+            cmd.assert_not_called()
+            self.assertTrue(self.hub.command(req)["ok"])
+            self.assertFalse(self.hub.command(req)["ok"])
+            cmd.assert_called_once_with(req)
+
+    def test_unified_estop_invalidates_a_connecting_posture(self):
+        q=self.unified()
+        def interrupt(*args):
+            with patch.object(self.hub.motion,"command",return_value=dict(ok=True)) as cmd:
+                self.assertTrue(self.hub.command(dict(channel="tcp",action="estop",confirmed=True))["ok"])
+                cmd.assert_called_once()
+        self.net.connect.side_effect=interrupt
+        self.assertFalse(self.hub.command(q)["ok"])
+        self.assertFalse(self.hub.command(q)["ok"])
+        self.net.sendall.assert_not_called()
+        self.assertEqual(self.p.pending,"")
+
     def test_no_automatic_or_duplicate_send(self):
         self.assertIn("stand",self.p.snapshot()["allowed"])
         self.net.sendall.assert_not_called()

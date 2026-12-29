@@ -84,3 +84,33 @@ class PortableTests(unittest.TestCase):
             dashboard.main()
         self.assertTrue(console.call_args.kwargs["read_only"])
         self.assertFalse(console.call_args.kwargs["tcp_posture"])
+        self.assertFalse(console.call_args.kwargs["gamepad"])
+
+    def test_public_windows_launch_modes(self):
+        root = Path(dashboard.__file__).parent
+        for alias in ("X30-Posture.cmd", "X30-Gamepad.cmd"):
+            self.assertIn('call "%~dp0X30-Dashboard.cmd"', (root/alias).read_text(encoding="utf-8"))
+        for launcher, flag, expected in (
+                ("X30-Dashboard.cmd", "--dashboard", (False, False, True)),
+                ("X30-Posture-Only.cmd", "--tcp-posture", (False, True, False)),
+                ("X30-Monitor.cmd", "--read-only", (True, False, False))):
+            with self.subTest(launcher=launcher), patch("sys.argv", ["dashboard.py", flag, "--no-browser"]), \
+                    patch.object(dashboard, "Server"), patch.object(dashboard, "Console") as console, \
+                    patch("sys.stdout", io.StringIO()):
+                script = (root/launcher).read_text(encoding="utf-8")
+                self.assertIn("dashboard.py " + flag, script)
+                self.assertIn("x30.local.json", script)
+                console.return_value.last_view = -100
+                dashboard.main()
+                mode = console.call_args.kwargs
+                self.assertEqual((mode["read_only"], mode["tcp_posture"], mode["gamepad"]), expected)
+                self.assertEqual(mode["posture_only"], mode["tcp_posture"])
+
+    def test_history_resolves_configured_client_ip(self):
+        with tempfile.TemporaryDirectory() as folder, patch.object(dashboard,"PC_IP","192.168.1.125"):
+            root = Path(folder)
+            report = dict(time="2025-01-01 00:00:00", by_request=[[
+                "[2025-01-01 00:00:01] Received stand up or sit down command 0x21010202"]],
+                link_events=["[2025-01-01 00:00:02] clean unactivated ip 0x7d01a8c0"])
+            (root/"X30-motion-report-20250101-000000.json").write_text(json.dumps(report),encoding="utf-8")
+            self.assertEqual(dashboard.controller_history(root)["client_cleanup"],"2025-01-01 00:00:02")
