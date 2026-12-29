@@ -1,0 +1,172 @@
+<!doctype html>
+<html lang="zh-CN"><head>
+<meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="x30" content="__TOKEN__">
+<title>绝影 X30 · 机器人控制台</title>
+<link rel="stylesheet" href="/style.css"><link rel="icon" href="/icons.svg">
+<script defer src="/cloud.js"></script><script defer src="/app.js"></script>
+</head><body>
+<header class="top">
+ <div class="brand">
+  <svg viewBox="0 0 51 40" fill="none" aria-hidden="true">
+   <path d="M1 6H13L23 18L17 25L1 6Z" fill="#4be7e1"/><path d="M30 6H44L20 34H6Z" fill="#29d9d3"/>
+   <path d="M29 27L35 20L47 34H35Z" fill="#a1f6f2"/><path d="M1 34L6 28H11L6 34Z" fill="#13a9cd"/>
+  </svg>
+  <div>绝影 <b>X30</b></div><span>机器人控制台</span>
+ </div>
+ <nav><button class="on" data-page="overview"><i data-icon="LayoutDashboard"></i>实时总览</button><button data-page="sensors"><i data-icon="Activity"></i>传感器数据</button><button data-page="diagnostics"><i data-icon="Network"></i>通信诊断</button></nav>
+ <div class="push"></div>
+ <button id="gasQuick" class="outline" title="查看气体检测仪六路状态">气体 · 等待</button>
+ <div id="link" class="link"><span class="dot"></span><span id="linkText">正在连接</span></div>
+ <time id="clock">--:--:--</time>
+ <button id="estop" disabled title="向实机发送软急停，仅限紧急情况。无法代替机身急停"><i data-icon="OctagonAlert"></i>软急停</button>
+</header>
+<main>
+<div id="banner" hidden role="status"></div>
+<section id="overview">
+ <div class="kpis">
+  <div><i data-icon="Box"></i><div>机身状态<strong id="pose">—</strong></div></div>
+  <div><i data-icon="Gauge"></i><div>当前前向速度<strong><span id="speed">—</span> <small>m/s</small></strong></div></div>
+  <div><i data-icon="BatteryMedium"></i><div>剩余电量<strong><span id="battery">—</span> <small>%</small><span class="gauge"><b id="fill"></b></span></strong></div></div>
+  <div><i data-icon="Thermometer"></i><div>最高电机温度<strong><span id="temp">—</span> <small>°C</small></strong></div></div>
+  <div><i data-icon="Timer"></i><div>开机时长<strong id="uptime">—</strong></div></div>
+  <div><i data-icon="Wifi"></i><div>状态往返时间<strong><span id="latency">—</span> <small>ms</small></strong></div></div>
+ </div>
+ <div class="board">
+  <article id="video" class="panel media">
+   <div class="head"><h2><i data-icon="Video"></i>前置摄像头</h2><span class="live" id="camBadge">等待视频</span><div class="push"></div>
+    <button class="icon" id="shot" title="保存当前 JPEG 帧" disabled><i data-icon="Camera"></i></button>
+    <button class="icon" id="retry" title="重新连接视频"><i data-icon="RefreshCw"></i></button>
+    <button class="icon expand" title="放大画面"><i data-icon="Maximize2"></i></button></div>
+   <div class="stage"><img id="camera" alt="X30 前置摄像头" hidden>
+    <div class="empty" id="camOff"><i data-icon="Video"></i><span>等待前摄画面</span></div>
+    <div class="tag" id="camSrc">RTSP · H.264</div><div class="tag end" id="camFps">— FPS</div>
+   </div>
+  </article>
+  <article id="laser" class="panel media">
+   <div class="head"><h2><i data-icon="Radar"></i>激光雷达</h2><span class="live" id="lidBadge">等待点云</span><div class="push"></div>
+    <select id="color" aria-label="点云着色" title="点云着色"><option value="height">高度</option><option value="intensity">强度</option></select>
+    <button class="icon" id="pcd" title="导出显示点云 PCD" disabled><i data-icon="Download"></i></button>
+    <button class="icon expand" title="放大点云"><i data-icon="Maximize2"></i></button></div>
+   <div class="stage"><canvas id="cloud" aria-label="实机激光点云，拖动旋转，滚轮缩放"></canvas>
+    <div class="empty" id="lidOff"><i data-icon="Radar"></i><span>等待点云</span></div>
+    <div class="tag" id="points">— 点</div><div class="tag end" id="cloudHz">— Hz</div>
+    <div class="tools"><button id="topDown" title="俯视"><i data-icon="ScanLine"></i></button><button id="reset" title="恢复三维视角"><i data-icon="Box"></i></button><button id="zin" title="放大"><i data-icon="Plus"></i></button><button id="zout" title="缩小"><i data-icon="Minus"></i></button></div>
+    <div class="scale"><span id="lo">−0.3 m</span><b></b><span id="hi">4.1 m</span></div>
+   </div>
+  </article>
+  <article id="imu" class="panel compact">
+    <div class="head"><h2><i data-icon="Activity"></i>惯性测量 <em>IMU</em></h2><span class="frequency" id="imuHz">—</span><div class="push"></div>
+    <div class="tabs" id="imuTabs"><button class="on" data-value="rpy_deg">姿态角</button><button data-value="omega_rad_s">角速度</button><button data-value="acc_m_s2">加速度</button></div></div>
+    <div class="readings" id="imuValues"></div>
+    <div class="trend"><canvas id="chart" aria-label="最近十秒的 IMU 读数曲线"></canvas></div>
+  </article>
+  <article id="joints" class="panel compact">
+   <div class="head"><h2><i data-icon="Orbit"></i>关节数据</h2><span class="frequency" id="jointHz">—</span><div class="push"></div>
+   <div class="tabs" id="jointTabs"><button data-value="position" class="on">角度</button><button data-value="velocity">速度</button><button data-value="effort">力矩</button><button data-value="temp">温度</button></div></div>
+   <div class="matrix"><table><thead><tr><th id="jointUnit">°</th><th>髋外展</th><th>髋屈伸</th><th>膝关节</th></tr></thead><tbody id="jointValues"></tbody></table></div>
+  </article>
+  <article id="control" class="panel">
+   <div class="head"><h2><i data-icon="Gamepad2"></i>运动控制</h2><div class="push"></div><span class="live" id="lockState">已锁定</span></div>
+   <div id="posturePanel" hidden>
+    <div class="postureTitle" id="poseTitle">电脑控制　·　仅起卧</div>
+    <div id="clientBox" hidden><button class="outline" id="clientToggle">连接电脑终端</button>
+    <p id="clientInfo"></p></div>
+    <div class="poseCard"><span>机身当前状态</span><strong id="poseLive">—</strong><small id="poseAge"></small></div>
+    <div class="poseButtons">
+     <button id="riseOnce" class="primary" disabled><i data-icon="ArrowUpFromLine"></i>起立</button>
+     <button id="lieOnce" class="primary" disabled><i data-icon="ArrowDownToLine"></i>趴下</button>
+    </div>
+    <p id="poseReason" role="status"></p>
+    <div class="poseCard"><span>最近一次指令</span><b id="poseResult">尚未发送</b><p id="poseTrace"></p><p id="poseDetail"></p></div>
+    <div class="poseCard" id="hostReport" hidden><span>运动主机日志 · 历史快照</span><small id="hostTime"></small><p id="hostEvent"></p></div>
+    <p id="posePath">UDP 192.168.1.103:43893 · 状态由 .105 返回</p>
+    <div class="notice"><i data-icon="ShieldCheck"></i><div>本页仅发起卧或软急停请求。趴下时机器狗可能短暂踏步或挪脚。请确认四腿周围无人、已离桩断充、手柄居中且急停可用。动作未确认时勿重复点击。</div></div>
+   </div>
+   <div class="drive">
+    <div><select id="channel" aria-label="电脑控制通道" disabled><option value="udp">手动直连 · UDP 103</option><option value="tcp">导航主机 · TCP 106</option></select>
+    <button id="enable" class="primary" disabled><i data-icon="LockKeyhole"></i><span>启用实机控制</span></button>
+    <p id="reason">正在核对实机状态</p></div>
+    <div class="line"><div class="row"><h3>机身动作</h3><span id="mode">—</span></div>
+    <div class="acts"><button data-action="stand" disabled><i data-icon="ArrowUpFromLine"></i>站立</button><button id="force" data-action="force" hidden disabled>力控</button><button data-action="step" disabled><i data-icon="Footprints"></i>踏步</button><button data-action="lie" disabled><i data-icon="ArrowDownToLine"></i>趴下</button></div></div>
+    <div class="line"><div class="row"><h3>方向控制</h3><span>按住移动 · 松开清零</span></div>
+     <div class="pad" id="pad"></div>
+     <button id="stop" disabled><i data-icon="CircleStop"></i>停止运动 <kbd>Space</kbd></button></div>
+    <div class="line tune"><div class="row"><h3>前后速度</h3><b><span id="target">—</span> m/s</b></div>
+    <input id="range" type="range" min="5" max="20" step="1" value="5" aria-label="前后速度" disabled>
+    <div class="row"><span>0.05</span><span>0.20 m/s</span></div>
+    <p id="caps">横移上限 0.08 m/s</p></div>
+    <div class="notice"><i data-icon="ShieldCheck"></i><div id="caution">保留手柄与机身急停。松开方向键仍可能踏步，停车请按「停止运动」。</div></div>
+   </div>
+  </article>
+ </div>
+</section>
+<section id="sensors" hidden>
+ <div class="subhead"><div><h1>传感器数据</h1><p>ROS 1 · 感知主机 192.168.1.105　 /　TCP · 智能控制器 192.168.1.106</p></div>
+ <div class="downloads"><button class="outline" id="history" title="导出最近十秒实收的 IMU 和关节数据，含原始时间戳"><i data-icon="FolderDown"></i>导出原频 CSV · 10 秒</button>
+ <button class="outline" id="save"><i data-icon="Download"></i>下载状态快照</button></div></div>
+ <article class="panel streams">
+  <h2><i data-icon="Settings2"></i>电脑端采集</h2>
+  <button data-stream="camera" disabled><i data-icon="Video"></i>前摄<span></span></button>
+  <button data-stream="lidar" disabled><i data-icon="Radar"></i>点云<span></span></button>
+  <button data-stream="imu" disabled><i data-icon="Activity"></i>IMU<span></span></button>
+  <button data-stream="joints" disabled><i data-icon="Orbit"></i>关节<span></span></button>
+ </article>
+ <article id="payloadPanel" class="panel">
+  <div class="head"><h2><i data-icon="Gauge"></i>环境与气体监测</h2><span id="gasState" class="live">未接入</span><div class="push"></div>
+   <button id="gasCsv" class="outline" disabled><i data-icon="Download"></i>近 5 分钟 CSV</button>
+   <button id="gasSave" class="outline" disabled><i data-icon="Download"></i>气体快照</button></div>
+  <div class="envBody">
+   <div class="gasTitle">逸云天　MS600-W-6 <span id="gasFeed">机载采集　/　UDP 8686</span></div>
+   <div id="gasReadings"></div>
+   <div id="gasTime">等待机载检测仪数据</div>
+   <p class="gasNote">≈ 表示按机载倍率换算的近似值。NOX 通道实际安装 NO₂ 传感器。报警状态来自设备，网页仅供辅助观察，请以现场校验合格的仪器为准。</p>
+   <details id="gasHelp"><summary>数据来源与精度</summary>
+    <p>测试机的检测仪经 USB 转串口接入背部主机，由 gas_client 1.0.4 采集。本机直接接收其 UDP 回包，无需登录远程桌面。请勿同时运行串口轮询工具。</p>
+    <p>O₂ 和 NOX 的回包标明十倍倍率，传输精度有限，不能据此还原仪器末位。快照包含原始值和倍率。趋势范围仅统计本页近 60 秒收到的有效读数，CSV 最多保留本页近 5 分钟。接收时间为电脑本地时间。</p>
+   </details>
+   <div class="envActions"><b>机载 ROS 目录</b><span id="envState" class="live">待检查</span><div class="push"></div>
+   <button id="envRefresh" class="outline" disabled><i data-icon="RefreshCw"></i>重新检查</button></div>
+   <div id="envDescription">连接后检查感知与导航主机的已发布话题。</div>
+   <div id="envResults" hidden></div>
+   <div id="envMeta"></div>
+   <details id="envList" hidden><summary id="envSummary">查看 ROS 话题</summary>
+    <div class="envActions"><input id="envSearch" type="search" autocomplete="off" placeholder="搜索话题、类型或发布者" aria-label="搜索机载话题">
+     <button class="outline" id="envExport"><i data-icon="Download"></i>导出清单</button></div>
+    <div class="scroll"><table class="big links"><thead><tr><th>主机</th><th>话题</th><th>类型</th><th>发布者</th></tr></thead><tbody id="envRows"></tbody></table></div>
+   </details>
+  </div>
+ </article>
+ <div class="detail">
+  <article class="panel"><div class="head"><h2><i data-icon="Orbit"></i>关节反馈</h2><div class="push"></div><button class="icon" id="csv" title="保存 12 关节 CSV"><i data-icon="Download"></i></button></div><div class="scroll"><table class="big"><thead><tr><th>关节</th><th>角度 °</th><th>位置 rad</th><th>速度 rad/s</th><th>力矩 N·m</th><th>电机 °C</th></tr></thead><tbody id="allJoints"></tbody></table></div></article>
+  <div class="stack">
+   <article class="panel"><div class="head"><h2><i data-icon="Compass"></i>惯导与腿式里程计</h2></div><div id="inertial" class="kv"></div></article>
+   <article class="panel"><div class="head"><h2><i data-icon="Gauge"></i>运动反馈</h2></div><div id="feedback" class="kv"></div></article>
+   <article class="panel"><div class="head"><h2><i data-icon="BatteryMedium"></i>电池与主机</h2></div><div id="power" class="kv"></div></article>
+   <article class="panel"><div class="head"><h2><i data-icon="Radar"></i>点云采集</h2><div class="push"></div>
+    <select id="rate" title="电脑订阅频率" aria-label="点云采集频率"><option value="0">暂停订阅</option><option value="1">1 Hz</option><option value="2.5" selected>2.5 Hz</option><option value="5">5 Hz</option><option value="10">连续订阅</option></select></div><div id="density" class="kv"></div><p class="note">只调节电脑端的读取频率。连续订阅会增加无线负载，画面卡顿时请调低。</p></article>
+  </div>
+ </div>
+</section>
+<section id="diagnostics" hidden>
+ <div class="subhead"><div><h1>通信诊断</h1><p id="path">核对专用无线网卡中</p></div><button class="outline" id="raw"><i data-icon="Download"></i>导出诊断 JSON</button></div>
+ <article class="panel"><div class="head"><h2><i data-icon="Cable"></i>实时链路</h2><span class="push"></span><span>数据年龄按本机接收时间计算</span></div>
+ <div class="scroll"><table class="big links"><thead><tr><th>信号</th><th>来源</th><th>状态</th><th>接收频率 / 往返</th><th>数据年龄</th><th>详情</th></tr></thead><tbody id="channels"></tbody></table></div></article>
+ <details class="panel"><summary>查看实机返回字段</summary><pre id="rawText"></pre></details>
+</section>
+<footer><span id="device">机器人网卡 · 未连接</span><span id="last">等待实机应答</span></footer>
+</main>
+<dialog id="poseConfirm"><div class="head"><h2>确认实机动作</h2></div>
+ <div class="dialogBody"><p id="poseAsk"></p><p>请确认机身和四腿周围已清空，已拔充电器，现场可随时用手柄或机身急停接管。只发一次，不自动重复。</p>
+ <div class="dialogActions"><button id="poseCancel" class="outline" autofocus>取消</button><button id="poseSend" class="primary" disabled>确认</button></div></div></dialog>
+<dialog id="confirm"><div class="head"><h2><i data-icon="TriangleAlert"></i>启用实机运动控制</h2><div class="push"></div><button class="icon" id="close"><i data-icon="X"></i></button></div>
+ <div class="dialogBody"><p>接下来的站立、踏步、方向和趴下操作会向真实 X30 发送运动指令，可能切换控制模式。启用本身不会让它动作。</p>
+ <p>首次试动请使用适配调试架，周围留出 5 米净空，安排专人监护并准备好机身急停。断网时网页可能无法停车，不能依靠网页软急停保障安全。</p>
+ <p id="steps">先站立，确认稳定后再踏步。松开方向键只清零速度。停止运动、切换窗口或授权到期后需重新启用。</p>
+ <p id="armStatus" role="status"></p>
+ <label id="manualLabel" hidden><input type="checkbox" id="manualAgree">我在现场目视操作，已核对机身状态和周围环境。已离桩、已拔充电器，普通行走步态、正常身高，手柄居中。直连无导航避障保证，动作未确认时不重复点击。</label>
+ <label><input type="checkbox" id="agreed">已确认现场安全、机端失联保护有效，没有其他控制端下发指令。</label>
+ <div class="dialogActions"><button id="cancel" class="outline">取消</button><button id="arm" class="primary" disabled>确认启用 · 120 秒</button></div></div>
+</dialog>
+<div id="toast" hidden role="status"></div>
+</body></html>
